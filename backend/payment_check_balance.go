@@ -232,13 +232,25 @@ func fetchTronAccountBalanceOnce(ctx context.Context, path, addr string) (*big.I
 	if code != "" {
 		return nil, code
 	}
+	var rawObj map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &rawObj); err != nil {
+		return nil, "bad_response"
+	}
+	if len(rawObj) == 0 {
+		// Unactivated TRON account returns `{}`.
+		return big.NewInt(0), ""
+	}
 	var parsed struct {
+		Address string `json:"address"`
 		Balance *int64 `json:"balance"`
 	}
 	if err := json.Unmarshal(raw, &parsed); err != nil {
 		return nil, "bad_response"
 	}
 	if parsed.Balance == nil {
+		if strings.TrimSpace(parsed.Address) == "" {
+			return nil, "bad_response"
+		}
 		return big.NewInt(0), ""
 	}
 	if *parsed.Balance < 0 {

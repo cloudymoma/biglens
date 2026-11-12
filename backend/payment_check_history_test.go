@@ -230,6 +230,48 @@ func TestFetchEVMUnsettledUsesRegistryAddresses(t *testing.T) {
 	}
 }
 
+func TestFetchEVMUnsettledSkipsSelfTransfer(t *testing.T) {
+	const (
+		userAddr   = "0x1111111111111111111111111111111111111111"
+		senderAddr = "0x2222222222222222222222222222222222222222"
+	)
+	rpc := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Write([]byte(`{"jsonrpc":"2.0","id":1,"result":[
+			{
+				"address":"` + usdtContract + `",
+				"topics":[
+					"0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef",
+					"0x0000000000000000000000001111111111111111111111111111111111111111",
+					"0x0000000000000000000000001111111111111111111111111111111111111111"
+				],
+				"data":"0x0000000000000000000000000000000000000000000000000000000005f5e100",
+				"blockNumber":"0x1406f45",
+				"transactionHash":"0xself_transfer"
+			},
+			{
+				"address":"` + usdtContract + `",
+				"topics":[
+					"0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef",
+					"0x0000000000000000000000002222222222222222222222222222222222222222",
+					"0x0000000000000000000000001111111111111111111111111111111111111111"
+				],
+				"data":"0x0000000000000000000000000000000000000000000000000000000002faf080",
+				"blockNumber":"0x1406f44",
+				"transactionHash":"0xreal_incoming"
+			}
+		]}`))
+	}))
+	defer rpc.Close()
+
+	txs, err := fetchEVMUnsettled(context.Background(), []string{rpc.URL}, "USDT", "eth", userAddr, 21000000, 21000600)
+	if err != nil {
+		t.Fatalf("fetchEVMUnsettled error: %v", err)
+	}
+	if len(txs) != 1 || txs[0].TxHash != "0xreal_incoming" || txs[0].Counterparty != senderAddr {
+		t.Fatalf("fetchEVMUnsettled txs = %+v, want only [0xreal_incoming] (self-transfer must not be tagged incoming)", txs)
+	}
+}
+
 func TestFetchEVMUnsettledSplitsRange(t *testing.T) {
 	const userAddr = "0x1111111111111111111111111111111111111111"
 	origSpan := payLogsMaxSpan

@@ -457,7 +457,7 @@ func convertEVMEthRows(txlist, internal []blockscoutTxRow, network, addr string,
 		from := strings.ToLower(strings.TrimSpace(r.From))
 		to := strings.ToLower(strings.TrimSpace(r.To))
 		created := strings.ToLower(strings.TrimSpace(r.ContractAddress))
-		if to != addr && !(to == "" && created == addr) {
+		if from == addr || (to != addr && !(to == "" && created == addr)) {
 			continue
 		}
 		v, ok := new(big.Int).SetString(strings.TrimSpace(r.Value), 10)
@@ -765,7 +765,7 @@ func fetchEVMUnsettled(ctx context.Context, rpcs []string, asset, network, addr 
 			}
 			fromAddr := "0x" + fromTopic[len(fromTopic)-40:]
 			toAddr := "0x" + toTopic[len(toTopic)-40:]
-			if toAddr != addr {
+			if toAddr != addr || fromAddr == addr {
 				continue
 			}
 			dataHex := strings.TrimPrefix(strings.TrimPrefix(strings.TrimSpace(lg.Data), "0x"), "0X")

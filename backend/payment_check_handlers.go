@@ -15,10 +15,12 @@ import (
 const (
 	payHeadsCacheTTL    = 4 * time.Second
 	payRecentCacheTTL   = 4 * time.Second
-	payHistoryCacheTTL  = 60 * time.Second
+	payHistoryRetainTTL = 15 * time.Minute
 	payLiveTotalTimeout = 15 * time.Second
 	payAlertWindow      = 24 * time.Hour
 )
+
+var payHistoryCacheTTL = 60 * time.Second
 
 var payLagSamplers = map[string]*lagSampler{
 	"eth":  {},
@@ -40,6 +42,7 @@ type payLiveResponse struct {
 	Balance      []payBalanceRow `json:"balance"`
 	BalanceError string          `json:"balance_error,omitempty"`
 	Latest       *payTx          `json:"latest"`
+	HistoryWarm  bool            `json:"history_warm"`
 	Alerts       []payAlert      `json:"alerts"`
 	Sources      []riskSource    `json:"sources"`
 }
@@ -64,9 +67,14 @@ type payAlert struct {
 }
 
 type cachedPayHistory struct {
-	txs   []payTx
-	scope payHistoryScope
-	since string
+	txs        []payTx
+	scope      payHistoryScope
+	since      string
+	freshUntil time.Time
+}
+
+func (e *cachedPayHistory) isStale(now time.Time) bool {
+	return e != nil && !e.freshUntil.IsZero() && !now.Before(e.freshUntil)
 }
 
 // rpcsFor returns the configured RPC endpoint list for network from l2Chains
@@ -341,6 +349,7 @@ func (h *APIHandler) PaymentCheckLive(w http.ResponseWriter, r *http.Request) {
 		histCutoff    string
 		histTruncated bool
 		hasHistCache  bool
+		histStale     bool
 		freezeStates  []issuerFreezeState
 		freezeErrCode string
 		ownOFACHit    bool
@@ -398,6 +407,7 @@ func (h *APIHandler) PaymentCheckLive(w http.ResponseWriter, r *http.Request) {
 					histTxs = clonePayTxs(entry.txs)
 					histCutoff, histTruncated = effectiveHistoryCutoff(entry)
 					hasHistCache = true
+					histStale = entry.isStale(now)
 				}
 			}
 		}
@@ -442,12 +452,12 @@ func (h *APIHandler) PaymentCheckLive(w http.ResponseWriter, r *http.Request) {
 
 	_ = g.Wait()
 
+	staleHist := false
 	if hasHistCache && h.cache != nil && (len(unsettledTxs) > 0 || len(recentTxs) > 0) {
 		histHashes := make(map[string]struct{}, len(histTxs))
 		for i := range histTxs {
 			histHashes[strings.ToLower(histTxs[i].TxHash)] = struct{}{}
 		}
-		staleHist := false
 		for _, list := range [][]payTx{unsettledTxs, recentTxs} {
 			for i := range list {
 				if isTxExpectedInHistory(list[i], histCutoff, histTruncated, now) {
@@ -464,6 +474,14 @@ func (h *APIHandler) PaymentCheckLive(w http.ResponseWriter, r *http.Request) {
 		if staleHist {
 			h.cache.Delete(histKey)
 		}
+	}
+	if hasHistCache && histStale && !staleHist && h.cache != nil {
+		freshTTL := payHistoryCacheTTL
+		go func() {
+			rCtx, rCancel := context.WithTimeout(context.Background(), payTronHistoryTimeout)
+			defer rCancel()
+			_, _ = h.loadAndCachePayHistory(rCtx, histKey, asset, network, addr, bsURL, rpcs, heads, time.Now().UTC(), freshTTL)
+		}()
 	}
 
 	candidates := mergeTxs(unsettledTxs, recentTxs, histTxs)
@@ -683,9 +701,76 @@ func (h *APIHandler) PaymentCheckLive(w http.ResponseWriter, r *http.Request) {
 		Balance:      balanceRows,
 		BalanceError: balErrStr,
 		Latest:       latest,
+		HistoryWarm:  hasHistCache && !staleHist && !histStale,
 		Alerts:       alerts,
 		Sources:      sources,
 	})
+}
+
+func (h *APIHandler) loadAndCachePayHistory(
+	ctx context.Context,
+	histKey, asset, network, addr, bsURL string,
+	rpcs []string,
+	heads payHeads,
+	now time.Time,
+	freshTTL time.Duration,
+) (*cachedPayHistory, error) {
+	if h.cache != nil {
+		if cached, ok := h.cache.Get(histKey); ok {
+			if entry, ok := cached.(*cachedPayHistory); ok && !entry.isStale(now) {
+				return entry, nil
+			}
+		}
+	}
+	since := now.Add(-payHistoryWindow).Truncate(time.Second)
+	v, err, _ := h.sf.Do(histKey, func() (any, error) {
+		if h.cache != nil {
+			if cached, ok := h.cache.Get(histKey); ok {
+				if entry, ok := cached.(*cachedPayHistory); ok && !entry.isStale(now) {
+					return entry, nil
+				}
+			}
+		}
+		var (
+			rawTxs []payTx
+			scope  payHistoryScope
+			err    error
+		)
+		switch network {
+		case "btc":
+			rawTxs, scope, err = fetchBTCHistory(ctx, addr, since)
+		case "sol":
+			rawTxs, scope, err = fetchSolanaHistory(ctx, h.cache, rpcs, asset, addr, since, heads)
+		case "tron":
+			rawTxs, scope, err = fetchTronHistory(ctx, asset, addr, since)
+		default:
+			rawTxs, scope, err = fetchEVMHistory(ctx, bsURL, asset, network, addr, since)
+		}
+		if err != nil {
+			return &cachedPayHistory{
+				txs:   clonePayTxs(rawTxs),
+				scope: scope,
+				since: since.Format(time.RFC3339),
+			}, err
+		}
+		refreshedAt := time.Now().UTC()
+		entry := &cachedPayHistory{
+			txs:        clonePayTxs(rawTxs),
+			scope:      scope,
+			since:      since.Format(time.RFC3339),
+			freshUntil: refreshedAt.Add(freshTTL),
+		}
+		if h.cache != nil {
+			retainTTL := max(freshTTL, payHistoryRetainTTL)
+			h.cache.SetWithTTL(histKey, entry, retainTTL)
+		}
+		return entry, nil
+	})
+	var histEntry *cachedPayHistory
+	if v != nil {
+		histEntry = v.(*cachedPayHistory)
+	}
+	return histEntry, err
 }
 
 func (h *APIHandler) PaymentCheckHistory(w http.ResponseWriter, r *http.Request) {
@@ -703,6 +788,7 @@ func (h *APIHandler) PaymentCheckHistory(w http.ResponseWriter, r *http.Request)
 	rpcs := h.payRPCs(network)
 	store := h.payRiskStore()
 	histKey := "pay:hist:" + network + ":" + asset + ":" + addr
+	freshTTL := payHistoryCacheTTL
 
 	var (
 		histEntry *cachedPayHistory
@@ -712,54 +798,7 @@ func (h *APIHandler) PaymentCheckHistory(w http.ResponseWriter, r *http.Request)
 	)
 
 	fetchHist := func() {
-		if h.cache != nil {
-			if cached, ok := h.cache.Get(histKey); ok {
-				histEntry = cached.(*cachedPayHistory)
-				return
-			}
-		}
-		v, err, _ := h.sf.Do(histKey, func() (any, error) {
-			if h.cache != nil {
-				if cached, ok := h.cache.Get(histKey); ok {
-					return cached, nil
-				}
-			}
-			var (
-				rawTxs []payTx
-				scope  payHistoryScope
-				err    error
-			)
-			switch network {
-			case "btc":
-				rawTxs, scope, err = fetchBTCHistory(bgCtx, addr, since)
-			case "sol":
-				rawTxs, scope, err = fetchSolanaHistory(bgCtx, h.cache, rpcs, asset, addr, since, heads)
-			case "tron":
-				rawTxs, scope, err = fetchTronHistory(bgCtx, asset, addr, since)
-			default:
-				rawTxs, scope, err = fetchEVMHistory(bgCtx, bsURL, asset, network, addr, since)
-			}
-			if err != nil {
-				return &cachedPayHistory{
-					txs:   clonePayTxs(rawTxs),
-					scope: scope,
-					since: since.Format(time.RFC3339),
-				}, err
-			}
-			entry := &cachedPayHistory{
-				txs:   clonePayTxs(rawTxs),
-				scope: scope,
-				since: since.Format(time.RFC3339),
-			}
-			if h.cache != nil {
-				h.cache.SetWithTTL(histKey, entry, payHistoryCacheTTL)
-			}
-			return entry, nil
-		})
-		if v != nil {
-			histEntry = v.(*cachedPayHistory)
-		}
-		histErr = err
+		histEntry, histErr = h.loadAndCachePayHistory(bgCtx, histKey, asset, network, addr, bsURL, rpcs, heads, now, freshTTL)
 	}
 
 	if network == "sol" {

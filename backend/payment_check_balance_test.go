@@ -192,6 +192,38 @@ func TestFetchTronBalancesInactiveAccount(t *testing.T) {
 	}
 }
 
+func TestFetchTronBalancesRejectsHTTP200ErrorObjects(t *testing.T) {
+	const tronAddr = "TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t"
+	origLim := tronGridLimiter
+	tronGridLimiter = rateLimiterUnlimited()
+	t.Cleanup(func() { tronGridLimiter = origLim })
+
+	for name, body := range map[string]string{
+		"java_exception_Error": `{"Error":"class org.tron.core.exception.BadItemException : invalid address"}`,
+		"server_busy_code":     `{"code":"SERVER_BUSY","message":"Server busy, please try later"}`,
+		"v1_success_false":     `{"success":false,"statusCode":500,"error":"Internal error"}`,
+		"rate_limit_200":       `{"success":false,"statusCode":429,"error":"Exceed the user daily usage"}`,
+		"unexpected_object":    `{"result":false}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.WriteHeader(http.StatusOK)
+				w.Write([]byte(body))
+			}))
+			defer srv.Close()
+
+			orig := tronGridBaseURL
+			tronGridBaseURL = srv.URL
+			defer func() { tronGridBaseURL = orig }()
+
+			rows := fetchTronBalances(context.Background(), "TRX", tronAddr)
+			if len(rows) != 1 || rows[0].Error == "" || rows[0].Finalized != "" {
+				t.Fatalf("HTTP 200 error payload %s produced TRX row = %+v, want loud Error and empty Finalized (never 0 TRX)", body, rows)
+			}
+		})
+	}
+}
+
 func TestFetchBalancesAllRowsFail(t *testing.T) {
 	const userAddr = "0x1111111111111111111111111111111111111111"
 	badRPC := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

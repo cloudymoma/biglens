@@ -1624,3 +1624,132 @@ func TestPaymentCheckLiveTruncatedHistoryDoesNotEvictCache(t *testing.T) {
 		t.Fatalf("expected truncated pay:hist cache to be evicted when a brand-new tx arrives after truncation cutoff")
 	}
 }
+
+func TestPaymentCheckLiveKeepsAlertsAndLatestPast60sHistoryTTL(t *testing.T) {
+	baseNow := time.Now().UTC().Truncate(time.Second)
+	nowSec := baseNow.Unix()
+
+	var (
+		serveSecondFake atomic.Bool
+		bsTokCalls      atomic.Int32
+	)
+
+	rpcSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Method string `json:"method"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		switch req.Method {
+		case "eth_getBlockByNumber":
+			// Finalized is 0xc8 (200), so unsettled eth_getLogs only scans [150, 210],
+			// missing block 20 (the settled payment & counterfeit token from 2h ago).
+			fmt.Fprintf(w, `{"jsonrpc":"2.0","id":1,"result":{"number":"0xc8","timestamp":"0x%x"}}`, nowSec)
+		case "eth_call":
+			fmt.Fprint(w, `{"jsonrpc":"2.0","id":1,"result":"0x0000000000000000000000000000000000000000000000000000000000000000"}`)
+		case "eth_getLogs":
+			fmt.Fprint(w, `{"jsonrpc":"2.0","id":1,"result":[]}`)
+		case "eth_getCode":
+			fmt.Fprint(w, `{"jsonrpc":"2.0","id":1,"result":"0x"}`)
+		}
+	}))
+	defer rpcSrv.Close()
+
+	bsSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("action") == "tokentx" {
+			bsTokCalls.Add(1)
+			extra := ""
+			if serveSecondFake.Load() {
+				extra = fmt.Sprintf(`,{
+					"hash":"0xfake_usdt_2",
+					"from":%q,
+					"to":%q,
+					"value":"900000000",
+					"timeStamp":"%d",
+					"contractAddress":"0xdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef",
+					"blockNumber":"25",
+					"tokenSymbol":"USDT",
+					"tokenDecimal":"6"
+				}`, handlerTestEVMPayer, handlerTestEVMAddr, nowSec-1800)
+			}
+			fmt.Fprintf(w, `{"status":"1","message":"OK","result":[
+				{
+					"hash":"0xsettled_real",
+					"from":%q,
+					"to":%q,
+					"value":"250000000",
+					"timeStamp":"%d",
+					"contractAddress":"0xdac17f958d2ee523a2206206994597c13d831ec7",
+					"blockNumber":"20",
+					"tokenSymbol":"USDT",
+					"tokenDecimal":"6"
+				},
+				{
+					"hash":"0xfake_usdt_1",
+					"from":%q,
+					"to":%q,
+					"value":"500000000",
+					"timeStamp":"%d",
+					"contractAddress":"0xfeedfacefeedfacefeedfacefeedfacefeedface",
+					"blockNumber":"21",
+					"tokenSymbol":"USDT",
+					"tokenDecimal":"6"
+				}%s
+			]}`, handlerTestEVMPayer, handlerTestEVMAddr, nowSec-7200,
+				handlerTestEVMPayer, handlerTestEVMAddr, nowSec-3600, extra)
+			return
+		}
+		fmt.Fprint(w, `{"status":"1","message":"OK","result":[]}`)
+	}))
+	defer bsSrv.Close()
+
+	origFresh := payHistoryCacheTTL
+	payHistoryCacheTTL = 50 * time.Millisecond
+	defer func() { payHistoryCacheTTL = origFresh }()
+
+	h := newTestPaymentAPIHandler(t, map[string][]string{"eth": {rpcSrv.URL}}, map[string]string{"eth": bsSrv.URL})
+	q := "asset=USDT&network=eth&address=" + handlerTestEVMAddr
+
+	recH := httptest.NewRecorder()
+	h.PaymentCheckHistory(recH, httptest.NewRequest(http.MethodGet, "/api/opendata/crypto/payment-check/history?"+q, nil))
+	if recH.Code != http.StatusOK || bsTokCalls.Load() != 1 {
+		t.Fatalf("initial /history code=%d bsTokCalls=%d", recH.Code, bsTokCalls.Load())
+	}
+
+	time.Sleep(65 * time.Millisecond)
+	serveSecondFake.Store(true)
+
+	// Poll /live after freshness window expired: must NOT drop settled Latest or 24h counterfeit alert,
+	// and must trigger background refresh of pay:hist.
+	liveAfter60s := payLive(t, h, q)
+	if liveAfter60s.Latest == nil || liveAfter60s.Latest.TxHash != "0xsettled_real" {
+		t.Fatalf("after 60s TTL, live.Latest = %+v, want 0xsettled_real (must not vanish)", liveAfter60s.Latest)
+	}
+	hasFake1 := false
+	for _, a := range liveAfter60s.Alerts {
+		if a.Code == "counterfeit_received" && a.TxHash == "0xfake_usdt_1" {
+			hasFake1 = true
+		}
+	}
+	if !hasFake1 {
+		t.Fatalf("after 60s TTL, live.Alerts = %+v, want counterfeit_received for 0xfake_usdt_1 preserved", liveAfter60s.Alerts)
+	}
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) && bsTokCalls.Load() < 2 {
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	if bsTokCalls.Load() < 2 {
+		t.Fatalf("expected background history refresh on stale pay:hist, got bsTokCalls=%d", bsTokCalls.Load())
+	}
+	liveRefreshed := payLive(t, h, q)
+	hasFake2 := false
+	for _, a := range liveRefreshed.Alerts {
+		if a.Code == "counterfeit_received" && a.TxHash == "0xfake_usdt_2" {
+			hasFake2 = true
+		}
+	}
+	if !hasFake2 {
+		t.Fatalf("after background refresh, live.Alerts = %+v, want 0xfake_usdt_2 included", liveRefreshed.Alerts)
+	}
+}

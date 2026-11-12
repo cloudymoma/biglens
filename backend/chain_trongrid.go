@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
@@ -70,7 +71,47 @@ func tronGridDoRetryAfter(ctx context.Context, method, path string, reqBody []by
 	if err != nil {
 		return nil, "bad_response", 0
 	}
+	if errCode := tronGridBodyErrorCode(body); errCode != "" {
+		return nil, errCode, 0
+	}
 	return body, "", 0
+}
+
+func isNonEmptyTronErrorField(raw json.RawMessage) bool {
+	s := strings.TrimSpace(string(raw))
+	return s != "" && s != "null" && s != `""` && s != "0" && s != "false"
+}
+
+// tronGridBodyErrorCode detects TronGrid / FullNode error payloads returned
+// inside HTTP 200 responses (e.g. `{"Error":"..."}`, `{"code":"SERVER_BUSY",...}`,
+// or `{"success":false,"statusCode":429,...}`).
+func tronGridBodyErrorCode(body []byte) string {
+	trimmed := bytes.TrimSpace(body)
+	if len(trimmed) <= 2 || trimmed[0] != '{' {
+		return ""
+	}
+	var env struct {
+		Success    *bool           `json:"success"`
+		Error      json.RawMessage `json:"Error"`
+		Code       json.RawMessage `json:"code"`
+		StatusCode *int            `json:"statusCode"`
+	}
+	if err := json.Unmarshal(trimmed, &env); err != nil {
+		return ""
+	}
+	if env.StatusCode != nil && *env.StatusCode == http.StatusTooManyRequests {
+		return "rate_limited"
+	}
+	if env.Success != nil && !*env.Success {
+		return "bad_response"
+	}
+	if env.StatusCode != nil && *env.StatusCode >= 400 {
+		return "bad_response"
+	}
+	if isNonEmptyTronErrorField(env.Error) || isNonEmptyTronErrorField(env.Code) {
+		return "bad_response"
+	}
+	return ""
 }
 
 // parseRetryAfter reads a Retry-After header: delay seconds or an HTTP date
