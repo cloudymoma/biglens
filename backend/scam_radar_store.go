@@ -640,6 +640,44 @@ func (s *riskStore) fakeTokenCreators(ctx context.Context, chain string, contrac
 	return out, rows.Err()
 }
 
+// fakeTokenMatches returns the subset of contracts that appear in scam_fake_tokens on chain.
+func (s *riskStore) fakeTokenMatches(ctx context.Context, chain string, contracts []string) (map[string]bool, error) {
+	out := map[string]bool{}
+	if len(contracts) == 0 {
+		return out, nil
+	}
+	const batchSize = 500
+	for start := 0; start < len(contracts); start += batchSize {
+		chunk := contracts[start:min(start+batchSize, len(contracts))]
+		placeholders := make([]string, len(chunk))
+		args := make([]any, 0, 1+len(chunk))
+		args = append(args, chain)
+		for i, c := range chunk {
+			placeholders[i] = "?"
+			args = append(args, normalizeScamAddr(chain, c))
+		}
+		rows, err := s.db.QueryContext(ctx, `SELECT contract FROM scam_fake_tokens
+		  WHERE chain = ? AND contract IN (`+strings.Join(placeholders, ",")+`)`, args...)
+		if err != nil {
+			return nil, fmt.Errorf("fake token matches: %w", err)
+		}
+		for rows.Next() {
+			var c string
+			if err := rows.Scan(&c); err != nil {
+				rows.Close()
+				return nil, fmt.Errorf("scan fake token match: %w", err)
+			}
+			out[c] = true
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		rows.Close()
+	}
+	return out, nil
+}
+
 // fakeTokenSet returns the set of known counterfeit token contracts for chain.
 func (s *riskStore) fakeTokenSet(ctx context.Context, chain string) (map[string]bool, error) {
 	out := map[string]bool{}

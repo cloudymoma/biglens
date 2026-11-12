@@ -4,6 +4,12 @@ import (
 	"context"
 	"database/sql"
 	"database/sql/driver"
+	"encoding/base64"
+	"encoding/json"
+	"io"
+	"math/big"
+	"net/http"
+	"net/http/httptest"
 	"path/filepath"
 	"reflect"
 	"slices"
@@ -556,9 +562,10 @@ func TestNormalizeMimicSymbol(t *testing.T) {
 }
 
 type queryCountingConnector struct {
-	dsn       string
-	drv       driver.Driver
-	listCalls *atomic.Int32
+	dsn           string
+	drv           driver.Driver
+	listCalls     *atomic.Int32
+	lastFakeQuery *atomic.Value
 }
 
 func (c *queryCountingConnector) Connect(ctx context.Context) (driver.Conn, error) {
@@ -566,19 +573,23 @@ func (c *queryCountingConnector) Connect(ctx context.Context) (driver.Conn, erro
 	if err != nil {
 		return nil, err
 	}
-	return &queryCountingConn{Conn: conn, listCalls: c.listCalls}, nil
+	return &queryCountingConn{Conn: conn, listCalls: c.listCalls, lastFakeQuery: c.lastFakeQuery}, nil
 }
 
 func (c *queryCountingConnector) Driver() driver.Driver { return c.drv }
 
 type queryCountingConn struct {
 	driver.Conn
-	listCalls *atomic.Int32
+	listCalls     *atomic.Int32
+	lastFakeQuery *atomic.Value
 }
 
 func (c *queryCountingConn) QueryContext(ctx context.Context, query string, args []driver.NamedValue) (driver.Rows, error) {
-	if strings.Contains(query, "FROM list_entries") {
+	if c.listCalls != nil && strings.Contains(query, "FROM list_entries") {
 		c.listCalls.Add(1)
+	}
+	if c.lastFakeQuery != nil && strings.Contains(query, "FROM scam_fake_tokens") && !strings.Contains(query, "creator !=") {
+		c.lastFakeQuery.Store(query)
 	}
 	if qc, ok := c.Conn.(driver.QueryerContext); ok {
 		return qc.QueryContext(ctx, query, args)
@@ -1068,5 +1079,228 @@ func TestCounterfeitDeployerFlag(t *testing.T) {
 	applyFlags(tronTxs, "USDT", familyTron)
 	if slices.Contains(tronTxs[0].Flags, "counterfeit_deployer") {
 		t.Errorf("tron flags = %v, want no counterfeit_deployer", tronTxs[0].Flags)
+	}
+}
+
+func TestFlagFailedOutgoingAndTierOtherOutgoingToLookalike(t *testing.T) {
+	txs := []payTx{
+		// 0: Trusted counterparty first.
+		{
+			TxHash:       "0x01",
+			Direction:    "in",
+			Timestamp:    "2026-10-06T12:00:00Z",
+			Amount:       "500",
+			TokenTier:    tierNative,
+			Counterparty: flagTestEVMReal,
+			Block:        100,
+		},
+		// 1: Failed outgoing transfer (e.g. OUT_OF_ENERGY / revert) to lookalike:
+		// MUST flag both "failed" and "sent_to_lookalike" and MUST NOT upgrade mimic to trustHigh.
+		{
+			TxHash:       "0x02",
+			Direction:    "out",
+			Timestamp:    "2026-10-06T12:01:00Z",
+			Amount:       "100",
+			TokenTier:    tierNative,
+			Counterparty: flagTestEVMMimic,
+			Block:        101,
+			Failed:       true,
+		},
+		// 2: Spoofed outgoing Transfer event on tierOther contract to lookalike:
+		// MUST flag "lookalike".
+		{
+			TxHash:        "0x03",
+			Direction:     "out",
+			Timestamp:     "2026-10-06T12:02:00Z",
+			Amount:        "100",
+			Symbol:        "REWARD",
+			TokenContract: "0xdead000000000000000000000000000000000099",
+			TokenTier:     tierOther,
+			Counterparty:  flagTestEVMMimic,
+			Block:         102,
+		},
+	}
+
+	applyFlags(txs, "USDT", familyEVM)
+
+	if !slices.Contains(txs[1].Flags, "failed") || !slices.Contains(txs[1].Flags, "sent_to_lookalike") {
+		t.Fatalf("failed outgoing to lookalike flags = %v, want [failed sent_to_lookalike]", txs[1].Flags)
+	}
+	if !slices.Contains(txs[2].Flags, "lookalike") {
+		t.Fatalf("tierOther outgoing to lookalike flags = %v, want [lookalike]", txs[2].Flags)
+	}
+}
+
+func TestFlagFailedIncomingGetsFailedFlag(t *testing.T) {
+	txs := []payTx{
+		{
+			TxHash:       "sig_failed_in",
+			Direction:    "in",
+			Timestamp:    "2026-10-06T12:00:00Z",
+			Amount:       "50",
+			TokenTier:    tierNative,
+			Counterparty: "9WzDXwBbmkg8ZTbNMqUxvQRAyrZzDsGYdLVL9zYtAWWM",
+			Block:        455000100,
+			Failed:       true,
+		},
+	}
+	applyFlags(txs, "USDC", familySol)
+	if !slices.Contains(txs[0].Flags, "failed") {
+		t.Fatalf("failed incoming Solana tx flags = %v, want [failed]", txs[0].Flags)
+	}
+}
+
+func TestFlagSameBlockBackrunPoisoningAndTronMillisecondOrder(t *testing.T) {
+	t.Run("same_block_evm_backrun_with_lexicographically_smaller_hash", func(t *testing.T) {
+		txs := []payTx{
+			// Poisoner landed in same block 200 with smaller TxHash "0x0001" (e.g. non-dust 1.00 USDT backrun).
+			{
+				TxHash:       "0x0001",
+				Direction:    "in",
+				Timestamp:    "2026-10-06T12:00:00Z",
+				Amount:       "1.00",
+				TokenTier:    tierNative,
+				Counterparty: flagTestEVMMimic,
+				Block:        200,
+			},
+			// Victim's genuine outgoing transfer in same block 200 with larger TxHash "0xfff0".
+			{
+				TxHash:       "0xfff0",
+				Direction:    "out",
+				Timestamp:    "2026-10-06T12:00:00Z",
+				Amount:       "500",
+				TokenTier:    tierNative,
+				Counterparty: flagTestEVMReal,
+				Block:        200,
+			},
+		}
+		applyFlags(txs, "USDT", familyEVM)
+		if !slices.Contains(txs[0].Flags, "lookalike") {
+			t.Fatalf("same-block backrun poisoner flags = %v, want [lookalike]", txs[0].Flags)
+		}
+		if len(txs[1].Flags) != 0 {
+			t.Fatalf("victim genuine outgoing flags = %v, want empty", txs[1].Flags)
+		}
+	})
+
+	t.Run("tron_same_second_millisecond_ordering", func(t *testing.T) {
+		const (
+			tronSelf  = "T9yD14Nj9j7xAB4dbGeiX9h8unkKHxuWwb"
+			tronReal  = "TLa2f6VPqDgRE67v1736s7bJ8Ray5wYjU7"
+			tronMimic = "TLa2f1111111111111111111111111YjU7"
+			usdtTron  = "TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t"
+		)
+		var realTRC, mimicTRC tronTRC20Row
+		_ = json.Unmarshal([]byte(`{"transaction_id":"ffff000000000000000000000000000000000000000000000000000000000001","type":"Transfer","from":"`+tronReal+`","to":"`+tronSelf+`","value":"100000000","block_timestamp":1759600000100,"token_info":{"symbol":"USDT","address":"`+usdtTron+`","decimals":6}}`), &realTRC)
+		_ = json.Unmarshal([]byte(`{"transaction_id":"0001000000000000000000000000000000000000000000000000000000000002","type":"Transfer","from":"`+tronMimic+`","to":"`+tronSelf+`","value":"2000000","block_timestamp":1759600000900,"token_info":{"symbol":"USDT","address":"`+usdtTron+`","decimals":6}}`), &mimicTRC)
+		realRow, ok1 := convertTronTRC20Row(realTRC, "USDT", tronSelf, false)
+		mimicRow, ok2 := convertTronTRC20Row(mimicTRC, "USDT", tronSelf, false)
+		if !ok1 || !ok2 {
+			t.Fatalf("convertTronTRC20Row ok1=%v ok2=%v", ok1, ok2)
+		}
+		txs := []payTx{mimicRow, realRow}
+		applyFlags(txs, "USDT", familyTron)
+		if !slices.Contains(txs[0].Flags, "lookalike") {
+			t.Fatalf("later-ms TRON mimic in same second flags = %v, want [lookalike]", txs[0].Flags)
+		}
+	})
+}
+
+func TestNormalizeMimicSymbolMathAlphanumericAndSolanaCounterfeitQuoting(t *testing.T) {
+	for raw, want := range map[string]string{
+		"𝐔𝐒𝐃𝐓":      "USDT",
+		"𝚄𝚂𝙳𝙲":      "USDC",
+		"𝕌𝕊𝔻ℂ":      "USDC",
+		"𝗨𝗦𝗗𝗧":      "USDT",
+		"U\u0301SDT": "USDT",
+		"𝐔𝐒𝐃𝐓𝟎":     "USDT",
+	} {
+		if got := normalizeMimicSymbol(raw); got != want {
+			t.Errorf("normalizeMimicSymbol(%q) = %q, want %q", raw, got, want)
+		}
+	}
+
+	fakeMint := testSolMintPubkey(777)
+	otherMint := testSolMintPubkey(778)
+	pdaFake, _ := deriveSolanaMetadataPDA(fakeMint)
+	fakeMetaB64 := base64.StdEncoding.EncodeToString(buildMetaplexMetadataBytes("Fake USD", "𝐔𝐒𝐃𝐂"))
+	otherMetaB64 := base64.StdEncoding.EncodeToString(buildMetaplexMetadataBytes("Weird", "BONK\u202eX"))
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Params []json.RawMessage `json:"params"`
+		}
+		b, _ := io.ReadAll(r.Body)
+		_ = json.Unmarshal(b, &req)
+		var keys []string
+		_ = json.Unmarshal(req.Params[0], &keys)
+		var vals []string
+		for _, k := range keys {
+			if k == pdaFake {
+				vals = append(vals, `{"data":["`+fakeMetaB64+`","base64"]}`)
+			} else {
+				vals = append(vals, `{"data":["`+otherMetaB64+`","base64"]}`)
+			}
+		}
+		w.Write([]byte(`{"jsonrpc":"2.0","id":1,"result":{"context":{"slot":1},"value":[` + strings.Join(vals, ",") + `]}}`))
+	}))
+	defer srv.Close()
+
+	txs := finalizeSolanaPayTxs(context.Background(), NewCache(time.Minute), []string{srv.URL}, []rawSolTransfer{
+		{txHash: "s1", direction: "in", timestamp: "2026-10-20T12:00:00Z", rawAmount: big.NewInt(1_000_000), decimals: 6, mint: fakeMint, slot: 2},
+		{txHash: "s2", direction: "in", timestamp: "2026-10-20T12:00:00Z", rawAmount: big.NewInt(1_000_000), decimals: 6, mint: otherMint, slot: 1},
+	}, "USDC")
+	if len(txs) != 2 {
+		t.Fatalf("len(txs) = %d, want 2", len(txs))
+	}
+	if txs[0].TokenTier != tierCounterfeit || !strings.HasPrefix(txs[0].Symbol, `"`) {
+		t.Errorf("Solana counterfeit row = tier %q symbol %q, want tierCounterfeit and quoted symbol", txs[0].TokenTier, txs[0].Symbol)
+	}
+	if strings.ContainsRune(txs[1].Symbol, '\u202e') {
+		t.Errorf("Solana tierOther symbol retained BiDi control rune: %q", txs[1].Symbol)
+	}
+}
+
+func TestApplyFakeTokenSetQueriesOnlyCandidateContracts(t *testing.T) {
+	ctx := context.Background()
+	baseStore := newTestRiskStore(t)
+
+	var lastFakeQuery atomic.Value
+	dsn := "file:" + filepath.Join(t.TempDir(), "fakeq.db") + "?_pragma=journal_mode(WAL)"
+	countingDB := sql.OpenDB(&queryCountingConnector{
+		dsn:           dsn,
+		drv:           baseStore.db.Driver(),
+		lastFakeQuery: &lastFakeQuery,
+	})
+	defer countingDB.Close()
+	if _, err := countingDB.Exec(riskSchema); err != nil {
+		t.Fatalf("apply schema: %v", err)
+	}
+	store := &riskStore{db: countingDB}
+	const fakeContract = "0xdeadbeef0000000000000000000000000000cafe"
+	if err := store.upsertFakeTokens(ctx, "eth", []fakeTokenRow{{
+		Contract: fakeContract, Symbol: "BONUS", Transfers: 10, Recipients: 5, FirstSeen: "2026-10-05", LastSeen: "2026-10-05",
+	}}); err != nil {
+		t.Fatalf("upsertFakeTokens: %v", err)
+	}
+
+	txs := []payTx{{
+		TxHash:        "0x1",
+		Direction:     "in",
+		Amount:        "10",
+		Symbol:        "BONUS",
+		TokenContract: fakeContract,
+		TokenTier:     tierOther,
+		Counterparty:  flagTestEVMOther,
+	}}
+	if err := applyFakeTokenSet(ctx, store, "eth", txs); err != nil {
+		t.Fatalf("applyFakeTokenSet: %v", err)
+	}
+	q, _ := lastFakeQuery.Load().(string)
+	if !strings.Contains(q, "contract IN") {
+		t.Fatalf("applyFakeTokenSet SQL = %q, want scoped `contract IN (...)` query instead of full-table scan", q)
+	}
+	if txs[0].TokenTier != tierCounterfeit {
+		t.Fatalf("TokenTier = %q, want tierCounterfeit", txs[0].TokenTier)
 	}
 }

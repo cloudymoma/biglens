@@ -51,6 +51,7 @@ type payTx struct {
 	Flags            []string  `json:"flags"`
 	CounterpartyHits []string  `json:"counterparty_hits,omitempty"`
 	rawValue         string
+	sortTimeMs       int64
 }
 
 type payHistoryScope struct {
@@ -301,7 +302,7 @@ func convertEVMTokenTxRows(rows []blockscoutTxRow, asset, network, addr string, 
 				symbol = fmt.Sprintf("%q", upSym)
 			} else {
 				tier = tierOther
-				symbol = upSym
+				symbol = sanitizeTokenSymbol(upSym)
 			}
 		}
 
@@ -507,10 +508,16 @@ func sortPayTxsDesc(txs []payTx) {
 			if txs[i].Timestamp != txs[j].Timestamp {
 				return txs[i].Timestamp > txs[j].Timestamp
 			}
+			if txs[i].sortTimeMs != txs[j].sortTimeMs {
+				return txs[i].sortTimeMs > txs[j].sortTimeMs
+			}
 			return txs[i].TxHash > txs[j].TxHash
 		}
 		if txs[i].Timestamp != txs[j].Timestamp {
 			return txs[i].Timestamp > txs[j].Timestamp
+		}
+		if txs[i].sortTimeMs != txs[j].sortTimeMs {
+			return txs[i].sortTimeMs > txs[j].sortTimeMs
 		}
 		if txs[i].Block != txs[j].Block {
 			return txs[i].Block > txs[j].Block
@@ -977,7 +984,7 @@ func convertTronTRC20Row(r tronTRC20Row, asset, addr string, onlyNonRegistry boo
 			symbol = fmt.Sprintf("%q", upSym)
 		} else {
 			tier = tierOther
-			symbol = upSym
+			symbol = sanitizeTokenSymbol(upSym)
 		}
 	}
 
@@ -995,6 +1002,7 @@ func convertTronTRC20Row(r tronTRC20Row, asset, addr string, onlyNonRegistry boo
 		Block:         0,
 		Flags:         []string{},
 		rawValue:      v.String(),
+		sortTimeMs:    r.BlockTimestamp,
 	}, true
 }
 
@@ -1043,6 +1051,7 @@ func convertTronAccountTxRows(rows []tronTxRow, asset, addr string) []payTx {
 				Failed:       failed,
 				Flags:        []string{},
 				rawValue:     amt.String(),
+				sortTimeMs:   r.BlockTimestamp,
 			})
 
 		case asset != "TRX" && c.Type == "TriggerSmartContract" && failed:
@@ -1080,6 +1089,7 @@ func convertTronAccountTxRows(rows []tronTxRow, asset, addr string) []payTx {
 				Failed:        true,
 				Flags:         []string{},
 				rawValue:      amt.String(),
+				sortTimeMs:    r.BlockTimestamp,
 			})
 		}
 	}
@@ -1358,6 +1368,9 @@ func mergeTxs(lists ...[]payTx) []payTx {
 				}
 				if out[idx].Timestamp == "" && tx.Timestamp != "" {
 					out[idx].Timestamp = tx.Timestamp
+				}
+				if out[idx].sortTimeMs == 0 && tx.sortTimeMs > 0 {
+					out[idx].sortTimeMs = tx.sortTimeMs
 				}
 				if !out[idx].Failed && tx.Failed {
 					out[idx].Failed = true

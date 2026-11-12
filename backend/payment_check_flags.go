@@ -52,8 +52,44 @@ var mimicHomoglyphs = map[rune]rune{
 	'Ρ': 'P', 'Τ': 'T', 'Υ': 'Y', 'Χ': 'X',
 	// Lisu lookalikes (seen in on-chain counterfeit USDC/USDT symbols)
 	'ꓚ': 'C', 'ꓓ': 'D', 'ꓰ': 'E', 'ꓧ': 'H', 'ꓢ': 'S', 'ꓔ': 'T', 'ꓴ': 'U',
+	// Letterlike BMP double-struck / script exceptions outside U+1D400..U+1D7FF
+	'ℂ': 'C', 'ℍ': 'H', 'ℕ': 'N', 'ℙ': 'P', 'ℚ': 'Q', 'ℝ': 'R', 'ℤ': 'Z',
+	'ℬ': 'B', 'ℰ': 'E', 'ℱ': 'F', 'ℋ': 'H', 'ℐ': 'I', 'ℒ': 'L', 'ℳ': 'M', 'ℛ': 'R',
 	// Superscript / subscript zero
 	'⁰': '0', '₀': '0',
+}
+
+func foldMathAlnum(r rune) rune {
+	if r >= 0x1D400 && r < 0x1D6A4 {
+		off := (r - 0x1D400) % 52
+		if off < 26 {
+			return 'A' + off
+		}
+		return 'A' + (off - 26)
+	}
+	if r >= 0x1D7CE && r < 0x1D800 {
+		return '0' + (r-0x1D7CE)%10
+	}
+	return r
+}
+
+// sanitizeTokenSymbol strips control and BiDi/formatting runes from untrusted
+// upstream token symbols and caps display length at 24 runes.
+func sanitizeTokenSymbol(s string) string {
+	var b strings.Builder
+	n := 0
+	for _, r := range s {
+		if unicode.Is(unicode.Cf, r) || unicode.IsControl(r) {
+			continue
+		}
+		if n >= 24 {
+			b.WriteRune('…')
+			break
+		}
+		b.WriteRune(r)
+		n++
+	}
+	return strings.TrimSpace(b.String())
 }
 
 // normalizeMimicSymbol normalizes an upstream token symbol to detect
@@ -61,12 +97,13 @@ var mimicHomoglyphs = map[rune]rune{
 func normalizeMimicSymbol(s string) string {
 	var b strings.Builder
 	for _, r := range s {
-		if unicode.IsSpace(r) || unicode.Is(unicode.Cf, r) {
+		if unicode.IsSpace(r) || unicode.Is(unicode.Cf, r) || unicode.Is(unicode.Mn, r) || unicode.Is(unicode.Me, r) {
 			continue
 		}
 		if r >= 0xFF01 && r <= 0xFF5E {
 			r -= 0xFEE0 // fullwidth ASCII to standard ASCII
 		}
+		r = foldMathAlnum(r)
 		if mapped, ok := mimicHomoglyphs[r]; ok {
 			r = mapped
 		}
@@ -175,17 +212,33 @@ func hasHighTrustLookalike(cp string, trust map[string]trustLevel, fam chainFami
 	return false
 }
 
+func sameBlockTieRank(tx payTx, asset string) int {
+	isOfficial := tx.TokenTier == tierNative || tx.TokenTier == tierBridged
+	if isOfficial && !tx.Failed && isPositiveAmount(tx.Amount) && !isDustAmount(tx.Amount, asset) {
+		if tx.Direction == "out" {
+			return 0
+		}
+		return 1
+	}
+	return 2
+}
+
 // applyFlags scans txs in chronological order (oldest -> newest; tie-breaking
-// by block and tx_hash, with unconfirmed mempool rows scanned last) to populate
-// txs[i].Flags in place without mutating the order of txs (spec §5.5, P3.1).
+// by block, sub-second timestamp, genuine trust-building rank, and tx_hash,
+// with unconfirmed mempool rows scanned last) to populate txs[i].Flags in place
+// without mutating the order of txs (spec §5.5, P3.1).
 func applyFlags(txs []payTx, asset string, fam chainFamily) {
 	order := make([]int, len(txs))
 	parsedTime := make([]int64, len(txs))
+	tieRank := make([]int, len(txs))
 	for i := range txs {
 		order[i] = i
-		if t, err := time.Parse(time.RFC3339, txs[i].Timestamp); err == nil {
+		if txs[i].sortTimeMs > 0 {
+			parsedTime[i] = txs[i].sortTimeMs * int64(time.Millisecond)
+		} else if t, err := time.Parse(time.RFC3339Nano, txs[i].Timestamp); err == nil {
 			parsedTime[i] = t.UnixNano()
 		}
+		tieRank[i] = sameBlockTieRank(txs[i], asset)
 	}
 
 	sort.SliceStable(order, func(a, b int) bool {
@@ -202,6 +255,9 @@ func applyFlags(txs []payTx, asset string, fam chainFamily) {
 			if parsedTime[ia] != parsedTime[ib] {
 				return parsedTime[ia] < parsedTime[ib]
 			}
+			if tieRank[ia] != tieRank[ib] {
+				return tieRank[ia] < tieRank[ib]
+			}
 			return txs[ia].TxHash < txs[ib].TxHash
 		}
 		if parsedTime[ia] != parsedTime[ib] {
@@ -209,6 +265,9 @@ func applyFlags(txs []payTx, asset string, fam chainFamily) {
 		}
 		if txs[ia].Block != txs[ib].Block {
 			return txs[ia].Block < txs[ib].Block
+		}
+		if tieRank[ia] != tieRank[ib] {
+			return tieRank[ia] < tieRank[ib]
 		}
 		return txs[ia].TxHash < txs[ib].TxHash
 	})
@@ -238,10 +297,11 @@ func applyFlags(txs []payTx, asset string, fam chainFamily) {
 		isCounterfeit := tx.TokenTier == tierCounterfeit
 		zeroVal := isOfficial && !tx.Failed && isZeroAmount(tx.Amount)
 		posVal := isOfficial && !tx.Failed && isPositiveAmount(tx.Amount)
+		posAttempt := isOfficial && isPositiveAmount(tx.Amount)
 		dustVal := isOfficial && !tx.Failed && isDustAmount(tx.Amount, asset)
 		cp := canonFlagAddr(tx.Counterparty, fam)
 
-		if tx.Direction == "out" && tx.Failed {
+		if tx.Failed {
 			flags = append(flags, "failed")
 		}
 		if isCounterfeit {
@@ -256,14 +316,14 @@ func applyFlags(txs []payTx, asset string, fam chainFamily) {
 
 		if cp != "" && trust[cp] != trustHigh {
 			switch {
-			case tx.Direction == "in" || (tx.Direction == "out" && (zeroVal || isCounterfeit)):
-				if hasLookalikeInTrust(cp, trust, fam) {
-					flags = append(flags, "lookalike")
-					tainted[cp] = true
-				}
-			case tx.Direction == "out" && posVal:
+			case tx.Direction == "out" && posAttempt:
 				if hasLookalikeInTrust(cp, trust, fam) {
 					flags = append(flags, "sent_to_lookalike")
+					tainted[cp] = true
+				}
+			default:
+				if hasLookalikeInTrust(cp, trust, fam) {
+					flags = append(flags, "lookalike")
 					tainted[cp] = true
 				}
 			}
@@ -273,7 +333,7 @@ func applyFlags(txs []payTx, asset string, fam chainFamily) {
 			if !slices.Contains(flags, "lookalike_known") {
 				flags = append(flags, "lookalike_known")
 			}
-			if tx.Direction == "out" && posVal && !slices.Contains(flags, "sent_to_lookalike") {
+			if tx.Direction == "out" && posAttempt && !slices.Contains(flags, "sent_to_lookalike") {
 				flags = append(flags, "sent_to_lookalike")
 			}
 		}
@@ -322,20 +382,29 @@ func applyFakeTokenSet(ctx context.Context, store *riskStore, network string, tx
 	if network != "eth" {
 		return nil
 	}
-	hasOther := false
+	var candidates []string
+	seen := make(map[string]bool)
 	for i := range txs {
-		if txs[i].TokenTier == tierOther && strings.TrimSpace(txs[i].TokenContract) != "" {
-			hasOther = true
-			break
+		if txs[i].TokenTier != tierOther {
+			continue
 		}
+		c := strings.ToLower(strings.TrimSpace(txs[i].TokenContract))
+		if c == "" || seen[c] {
+			continue
+		}
+		if _, isReg := lookupRegistryToken(network, c); isReg {
+			continue
+		}
+		seen[c] = true
+		candidates = append(candidates, c)
 	}
-	if !hasOther {
+	if len(candidates) == 0 {
 		return nil
 	}
 	if store == nil {
 		return errors.New("unavailable")
 	}
-	fakes, err := store.fakeTokenSet(ctx, "eth")
+	fakes, err := store.fakeTokenMatches(ctx, "eth", candidates)
 	if err != nil {
 		return errors.New("unavailable")
 	}

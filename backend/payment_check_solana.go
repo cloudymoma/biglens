@@ -930,13 +930,14 @@ func finalizeSolanaPayTxsWithErr(ctx context.Context, cache *Cache, rpcs []strin
 			} else {
 				sym := mintSymbols[r.mint]
 				if sym != "" && normalizeMimicSymbol(sym) == asset {
-					symbol = sym
+					symbol = fmt.Sprintf("%q", sym)
 					tier = tierCounterfeit
 				} else {
-					if sym == "" {
-						sym = r.mint[:min(6, len(r.mint))]
+					cleanSym := sanitizeTokenSymbol(sym)
+					if cleanSym == "" {
+						cleanSym = r.mint[:min(6, len(r.mint))]
 					}
-					symbol = sym
+					symbol = cleanSym
 					tier = tierOther
 				}
 			}
