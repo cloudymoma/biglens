@@ -12,48 +12,22 @@ import { RISK_BADGES } from './addressRiskTools';
 import {
   flagBadgeClass,
   fmtAsOf,
-  formatPayError,
+  formatHistoryTruncationNote,
   formatTokenAmount,
-  historySourceId,
+  formatTxBlockCell,
+  formatTxTimeCell,
   levelColors,
   PAY_NETWORKS,
   primaryFlagForTx,
   shortAddr,
+  shouldHideNoiseRow,
+  summarizeHistorySourceErrors,
   tierBadgeInfo,
 } from './paymentCheck';
 import { ChainIcon, TokenIcon } from './CryptoIcons';
 import PaymentTxDetail from './PaymentTxDetail';
 
 type DirFilter = 'all' | 'in' | 'out';
-
-// Returns true when a row should be hidden by the "Hide zero-value & unrelated tokens"
-// toggle (spec Task 13: hides `other` tier, standalone `dust`, and standalone `zero_value`,
-// but NEVER hides poisoning evidence, Scam Radar deployer hits, `rbf_signaled`, or any
-// `DANGER` row).
-function shouldHideNoiseRow(tx: PaymentTx): boolean {
-  if (tx.level === 'DANGER') {
-    return false;
-  }
-  const hasCriticalOrPoisonFlag =
-    tx.flags.includes('lookalike') ||
-    tx.flags.includes('lookalike_known') ||
-    tx.flags.includes('sent_to_lookalike') ||
-    tx.flags.includes('counterfeit_token') ||
-    tx.flags.includes('counterfeit_deployer') ||
-    tx.flags.includes('counterparty_listed') ||
-    tx.flags.includes('rbf_signaled') ||
-    tx.flags.includes('failed');
-  if (hasCriticalOrPoisonFlag) {
-    return false;
-  }
-  if (tx.token_tier === 'other') {
-    return true;
-  }
-  if (tx.flags.includes('zero_value') || tx.flags.includes('dust')) {
-    return true;
-  }
-  return false;
-}
 
 export default function PaymentHistory({
   history,
@@ -105,16 +79,20 @@ export default function PaymentHistory({
   if (!history) return null;
 
   const netOpt = PAY_NETWORKS[history.network];
-  const histSrc = history.sources.find(s => s.id === historySourceId(history.network));
-  const histErrReason = histSrc?.status === 'error' ? formatPayError(histSrc.error) : '';
+  const { primaryError: histErrReason, degradedNotice } = summarizeHistorySourceErrors(
+    history.network,
+    history.sources,
+  );
   const historyUnavailableEmpty = Boolean(histErrReason) && history.txs.length === 0;
+  const truncationNote = formatHistoryTruncationNote(history.network, history.scope);
 
-  const filtered = history.txs.filter(tx => {
+  const filtered = history.txs.filter((tx: PaymentTx) => {
     if (dirFilter !== 'all' && tx.direction !== dirFilter) return false;
     if (hideNoise && shouldHideNoiseRow(tx)) return false;
     return true;
   });
   const hiddenCount = history.txs.length - filtered.length;
+  const occByBaseKey = new Map<string, number>();
 
   const scopeParts: string[] = [];
   if (history.scope.tokentx > 0) scopeParts.push(`tokentx: ${history.scope.tokentx}`);
@@ -126,8 +104,8 @@ export default function PaymentHistory({
   }
 
   const note = historyUnavailableEmpty
-    ? `since ${history.since.slice(0, 10)} · history unavailable · updated ${fmtAsOf(history.as_of)}`
-    : `since ${history.since.slice(0, 10)} · ${filtered.length} shown of ${history.txs.length} · updated ${fmtAsOf(history.as_of)}`;
+    ? `${shortAddr(history.address)} · since ${history.since.slice(0, 10)} · history unavailable · updated ${fmtAsOf(history.as_of)}`
+    : `${shortAddr(history.address)} · since ${history.since.slice(0, 10)} · ${filtered.length} shown of ${history.txs.length} · updated ${fmtAsOf(history.as_of)}`;
 
   return (
     <Panel
@@ -156,6 +134,12 @@ export default function PaymentHistory({
                 {loading ? 'Retrying…' : 'Retry'}
               </button>
             )}
+          </div>
+        )}
+
+        {degradedNotice && (
+          <div className="rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-xs text-amber-200">
+            {degradedNotice}
           </div>
         )}
 
@@ -215,8 +199,11 @@ export default function PaymentHistory({
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-zinc-800/40 font-mono">
-                    {filtered.map((tx, idx) => {
-                      const rowKey = `${tx.tx_hash}:${tx.token_contract}:${tx.direction}:${tx.counterparty}:${idx}`;
+                    {filtered.map((tx: PaymentTx) => {
+                      const baseKey = `${tx.tx_hash}:${tx.token_contract}:${tx.direction}:${tx.counterparty}:${tx.amount}`;
+                      const occ = occByBaseKey.get(baseKey) ?? 0;
+                      occByBaseKey.set(baseKey, occ + 1);
+                      const rowKey = `${baseKey}:${occ}`;
                       const isOpen = expandedKey === rowKey;
                       const colors = levelColors(tx.level);
                       const tierInfo = tierBadgeInfo(tx.token_tier);
@@ -232,9 +219,7 @@ export default function PaymentHistory({
                             <td className="py-2 pr-3 whitespace-nowrap text-zinc-400">
                               <span className="inline-flex items-center gap-1">
                                 {isOpen ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
-                                {tx.timestamp
-                                  ? tx.timestamp.slice(5, 19).replace('T', ' ')
-                                  : '0 conf'}
+                                {formatTxTimeCell(tx, history.network)}
                               </span>
                             </td>
                             <td className="py-2 px-2 whitespace-nowrap">
@@ -276,7 +261,7 @@ export default function PaymentHistory({
                               className="py-2 px-3 whitespace-nowrap text-zinc-300"
                               title={tx.counterparty}
                             >
-                              <span>{shortAddr(tx.counterparty)}</span>
+                              <span>{tx.counterparty ? shortAddr(tx.counterparty) : '—'}</span>
                               {tx.counterparty_hits?.map(src => {
                                 const b = RISK_BADGES[src];
                                 return (
@@ -291,7 +276,7 @@ export default function PaymentHistory({
                             </td>
                             <td className="py-2 px-3 whitespace-nowrap text-zinc-400">
                               <span className="mr-2">
-                                {tx.block > 0 ? `#${tx.block.toLocaleString('en')}` : '0 conf (mempool)'}
+                                {formatTxBlockCell(tx, history.network)}
                               </span>
                               <a
                                 href={tx.explorer_url}
@@ -351,11 +336,7 @@ export default function PaymentHistory({
             {histErrReason ? ` · ${histErrReason}` : ''}
             {scopeParts.length > 0 ? ` · ${scopeParts.join(' · ')}` : ''}
           </span>
-          {history.scope.truncated && (
-            <span className="text-amber-300">
-              Showing the newest 1000 transfers; older ones in the 7-day window are not shown.
-            </span>
-          )}
+          {truncationNote && <span className="text-amber-300">{truncationNote}</span>}
         </div>
       </div>
     </Panel>

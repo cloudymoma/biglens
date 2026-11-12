@@ -1,6 +1,9 @@
 import type {
+  AddressRiskSource,
   PaymentAsset,
   PaymentFinalityLevel,
+  PaymentHeads,
+  PaymentHistoryScope,
   PaymentNetwork,
   PaymentTokenTier,
   PaymentTx,
@@ -244,6 +247,13 @@ export function tierBadgeInfo(tier: PaymentTokenTier): {
         detail: 'Unregistered token contract mimicking the official asset symbol — not genuine funds.',
         className: 'bg-red-500/15 text-red-300 border-red-500/30',
       };
+    case 'unverified':
+      return {
+        label: '⚠ unverified token',
+        detail:
+          'Token metadata lookup failed — could not verify whether this mint mimics the official symbol.',
+        className: 'bg-amber-500/15 text-amber-300 border-amber-500/30',
+      };
     case 'other':
       return {
         label: 'unrelated token',
@@ -251,6 +261,149 @@ export function tierBadgeInfo(tier: PaymentTokenTier): {
         className: 'bg-zinc-800 text-zinc-400 border-zinc-700',
       };
   }
+}
+
+// Returns true when a row should be hidden by the "Hide zero-value & unrelated tokens"
+// toggle (spec Task 13: hides `other` tier, standalone `dust`, and standalone `zero_value`,
+// but NEVER hides `unverified` tokens, poisoning evidence, Scam Radar deployer hits,
+// `rbf_signaled`, or any `DANGER` row).
+export function shouldHideNoiseRow(
+  tx: Pick<PaymentTx, 'level' | 'token_tier' | 'flags'>,
+): boolean {
+  if (tx.level === 'DANGER') {
+    return false;
+  }
+  const hasCriticalOrPoisonFlag =
+    tx.flags.includes('lookalike') ||
+    tx.flags.includes('lookalike_known') ||
+    tx.flags.includes('sent_to_lookalike') ||
+    tx.flags.includes('counterfeit_token') ||
+    tx.flags.includes('counterfeit_deployer') ||
+    tx.flags.includes('counterparty_listed') ||
+    tx.flags.includes('rbf_signaled') ||
+    tx.flags.includes('failed');
+  if (hasCriticalOrPoisonFlag) {
+    return false;
+  }
+  if (tx.token_tier === 'other') {
+    return true;
+  }
+  if (tx.flags.includes('zero_value') || tx.flags.includes('dust')) {
+    return true;
+  }
+  return false;
+}
+
+export function formatTxTimeCell(
+  tx: Pick<PaymentTx, 'timestamp' | 'block'>,
+  network: PaymentNetwork,
+): string {
+  if (tx.timestamp) {
+    return tx.timestamp.slice(5, 19).replace('T', ' ');
+  }
+  if (network === 'btc' && tx.block === 0) {
+    return '0 conf';
+  }
+  return '—';
+}
+
+export function formatTxBlockCell(
+  tx: Pick<PaymentTx, 'block' | 'level'>,
+  network: PaymentNetwork,
+): string {
+  if (tx.block > 0) {
+    return `#${tx.block.toLocaleString('en')}`;
+  }
+  if (network === 'btc') {
+    return '0 conf (mempool)';
+  }
+  if (network === 'tron') {
+    return tx.level === 'FINALIZED' ? 'solidified' : 'block pending';
+  }
+  return '—';
+}
+
+export function formatHeadRelation(
+  tx: Pick<PaymentTx, 'block' | 'level'>,
+  network: PaymentNetwork,
+  heads?: PaymentHeads,
+): string {
+  const blockLabel =
+    tx.block > 0
+      ? network === 'sol'
+        ? `slot #${tx.block.toLocaleString('en')}`
+        : `block #${tx.block.toLocaleString('en')}`
+      : network === 'btc'
+        ? '0 confirmations (unconfirmed in mempool)'
+        : network === 'tron'
+          ? tx.level === 'FINALIZED'
+            ? 'solidified on-chain'
+            : 'block pending solidification'
+          : 'block pending';
+  if (!heads || heads.latest <= 0) return blockLabel;
+  if (network === 'tron') {
+    return `${blockLabel} · solidified at #${heads.finalized.toLocaleString('en')} · latest #${heads.latest.toLocaleString('en')}`;
+  }
+  if (network === 'sol') {
+    return `${blockLabel} · finalized slot #${heads.finalized.toLocaleString('en')} · confirmed slot #${heads.safe.toLocaleString('en')} · processed slot #${heads.latest.toLocaleString('en')}`;
+  }
+  return `${blockLabel} · finalized at #${heads.finalized.toLocaleString('en')} · safe at #${heads.safe.toLocaleString('en')} · latest #${heads.latest.toLocaleString('en')}`;
+}
+
+export function computeTxConfirmations(
+  tx: Pick<PaymentTx, 'block'>,
+  network: PaymentNetwork,
+  heads: Pick<PaymentHeads, 'latest'>,
+): number | null {
+  if (network === 'sol') return null;
+  if (tx.block > 0) {
+    if (heads.latest <= 0) return null;
+    return heads.latest >= tx.block ? heads.latest - tx.block + 1 : 1;
+  }
+  return network === 'btc' ? 0 : null;
+}
+
+export function formatHistoryTruncationNote(
+  network: PaymentNetwork,
+  scope: Pick<PaymentHistoryScope, 'truncated' | 'truncated_failed_outgoing'>,
+): string {
+  const parts: string[] = [];
+  if (scope.truncated) {
+    if (network === 'sol') {
+      parts.push('Showing the newest 40 transactions; older transfers in the 7-day window are not shown.');
+    } else if (network === 'btc') {
+      parts.push('Showing up to 8 pages (~200 transactions); older transfers in the 7-day window are not shown.');
+    } else {
+      parts.push('Showing the newest 1,000 transfers; older ones in the 7-day window are not shown.');
+    }
+  }
+  if (scope.truncated_failed_outgoing) {
+    parts.push('Older failed outgoing transfers in the 7-day window may be omitted (200-tx cap).');
+  }
+  return parts.join(' ');
+}
+
+export function summarizeHistorySourceErrors(
+  network: PaymentNetwork,
+  sources: Array<Pick<AddressRiskSource, 'id' | 'status' | 'error'>>,
+): { primaryError: string; degradedNotice: string } {
+  const primaryId = historySourceId(network);
+  const primarySrc = sources.find(s => s.id === primaryId);
+  const primaryError = primarySrc?.status === 'error' ? formatPayError(primarySrc.error) : '';
+
+  const degradedParts: string[] = [];
+  for (const s of sources) {
+    if (s.id === primaryId || s.status !== 'error') continue;
+    const label = PAY_SOURCE_LABELS[s.id] ?? s.id;
+    degradedParts.push(`${label}: ${formatPayError(s.error)}`);
+  }
+  return {
+    primaryError,
+    degradedNotice:
+      degradedParts.length > 0
+        ? `Partial verification (${degradedParts.join(' · ')}) — settlement levels or local screening may be incomplete.`
+        : '',
+  };
 }
 
 export interface FlagMeta {

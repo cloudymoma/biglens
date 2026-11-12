@@ -15,6 +15,7 @@ import { Panel } from './shared';
 import RiskResultView from './RiskResultView';
 import { RISK_BADGES, sourceState } from './addressRiskTools';
 import {
+  computeTxConfirmations,
   FLAG_META,
   flagBadgeClass,
   fmtAsOf,
@@ -103,16 +104,17 @@ export function PaymentAlertsBanner({
 export function PaymentBalancePanel({ live }: { live: PaymentLiveResponse }) {
   const isTron = live.network === 'tron';
   const netOpt = PAY_NETWORKS[live.network];
+  const addrTag = `${shortAddr(live.address)} · `;
   const headsNote =
     live.heads.latest > 0
       ? isTron
-        ? `solidified #${live.heads.finalized.toLocaleString('en')} · latest #${live.heads.latest.toLocaleString('en')}`
+        ? `${addrTag}solidified #${live.heads.finalized.toLocaleString('en')} · latest #${live.heads.latest.toLocaleString('en')}`
         : live.network === 'btc'
-          ? `finalized (≥6 conf) #${live.heads.finalized.toLocaleString('en')} · safe (3 conf) #${live.heads.safe.toLocaleString('en')} · latest #${live.heads.latest.toLocaleString('en')}`
+          ? `${addrTag}finalized (≥6 conf) #${live.heads.finalized.toLocaleString('en')} · safe (3 conf) #${live.heads.safe.toLocaleString('en')} · latest #${live.heads.latest.toLocaleString('en')}`
           : live.network === 'sol'
-            ? `finalized slot #${live.heads.finalized.toLocaleString('en')} · confirmed slot #${live.heads.safe.toLocaleString('en')} · processed slot #${live.heads.latest.toLocaleString('en')}`
-            : `finalized #${live.heads.finalized.toLocaleString('en')} · safe #${live.heads.safe.toLocaleString('en')} · latest #${live.heads.latest.toLocaleString('en')}`
-      : `updated ${fmtAsOf(live.as_of)}`;
+            ? `${addrTag}finalized slot #${live.heads.finalized.toLocaleString('en')} · confirmed slot #${live.heads.safe.toLocaleString('en')} · processed slot #${live.heads.latest.toLocaleString('en')}`
+            : `${addrTag}finalized #${live.heads.finalized.toLocaleString('en')} · safe #${live.heads.safe.toLocaleString('en')} · latest #${live.heads.latest.toLocaleString('en')}`
+      : `${addrTag}updated ${fmtAsOf(live.as_of)}`;
 
   return (
     <Panel
@@ -223,7 +225,7 @@ export function PaymentLatestCard({
 }) {
   const tx = live.latest;
   const netOpt = PAY_NETWORKS[live.network];
-  const note = `updated ${fmtAsOf(live.as_of)} · refreshes every ${pollSec}s`;
+  const note = `${shortAddr(live.address)} · updated ${fmtAsOf(live.as_of)} · refreshes every ${pollSec}s`;
   const recentSrcId = recentTransferSourceId(live.network, live.asset);
   const recentSrc = live.sources.find(s => s.id === recentSrcId);
   const recentErrReason = recentSrc?.status === 'error' ? formatPayError(recentSrc.error) : '';
@@ -257,12 +259,18 @@ export function PaymentLatestCard({
             </div>
           )}
           <LatestSettlementBody tx={tx} live={live} netOpt={netOpt} onInspect={onInspect} />
-          <PayerCleanlinessSection
-            key={`${live.network}:${tx.tx_hash}:${tx.counterparty}`}
-            payer={tx.counterparty}
-            network={live.network}
-            onInspect={onInspect}
-          />
+          {tx.counterparty ? (
+            <PayerCleanlinessSection
+              key={`${live.network}:${tx.tx_hash}:${tx.counterparty}`}
+              payer={tx.counterparty}
+              network={live.network}
+              onInspect={onInspect}
+            />
+          ) : (
+            <div className="rounded-lg border border-zinc-800/80 bg-zinc-900/40 p-3 text-xs text-zinc-400">
+              Counterparty (payer): Unknown counterparty — payer screening not applicable.
+            </div>
+          )}
         </div>
       )}
     </Panel>
@@ -282,16 +290,7 @@ function LatestSettlementBody({
 }) {
   const colors = levelColors(tx.level);
   const tierInfo = tierBadgeInfo(tx.token_tier);
-  const confirmations =
-    live.network === 'sol'
-      ? null
-      : tx.block > 0
-        ? live.heads.latest >= tx.block
-          ? live.heads.latest - tx.block + 1
-          : 1
-        : live.network === 'btc'
-          ? 0
-          : null;
+  const confirmations = computeTxConfirmations(tx, live.network, live.heads);
 
   return (
     <div className="space-y-3">

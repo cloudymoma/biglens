@@ -14,6 +14,7 @@ import { RISK_BADGES, RISK_SOURCE_LABELS } from './addressRiskTools';
 import {
   FLAG_META,
   flagBadgeClass,
+  formatHeadRelation,
   levelColors,
   levelCopy,
   OFFICIAL_CONTRACTS,
@@ -60,22 +61,7 @@ export default function PaymentTxDetail({
       });
   };
 
-  const headRelation = (() => {
-    const blockLabel =
-      tx.block > 0
-        ? network === 'sol'
-          ? `slot #${tx.block.toLocaleString('en')}`
-          : `block #${tx.block.toLocaleString('en')}`
-        : '0 confirmations (unconfirmed in mempool)';
-    if (!heads || heads.latest === 0) return blockLabel;
-    if (network === 'tron') {
-      return `${blockLabel} · solidified at #${heads.finalized.toLocaleString('en')} · latest #${heads.latest.toLocaleString('en')}`;
-    }
-    if (network === 'sol') {
-      return `${blockLabel} · finalized slot #${heads.finalized.toLocaleString('en')} · confirmed slot #${heads.safe.toLocaleString('en')} · processed slot #${heads.latest.toLocaleString('en')}`;
-    }
-    return `${blockLabel} · finalized at #${heads.finalized.toLocaleString('en')} · safe at #${heads.safe.toLocaleString('en')} · latest #${heads.latest.toLocaleString('en')}`;
-  })();
+  const headRelation = formatHeadRelation(tx, network, heads);
 
   return (
     <div className="rounded-xl border border-zinc-800 bg-zinc-950/90 p-4 space-y-4 text-xs">

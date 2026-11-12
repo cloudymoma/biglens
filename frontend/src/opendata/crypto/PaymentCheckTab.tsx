@@ -410,6 +410,7 @@ function PaymentCheckSession({
           const isNewHash = prevHash !== undefined && Boolean(nextHash) && nextHash !== prevHash;
           const shouldRefreshHistory =
             historyNeedsRetryRef.current ||
+            d.history_warm === false ||
             isNewHash ||
             historyMissingLatestTx(historyRef.current, d.latest);
           if (shouldRefreshHistory) {

@@ -1,9 +1,12 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { historyMissingLatestTx } from '../src/opendata/crypto/paymentCheck.ts';
+import * as payCheck from '../src/opendata/crypto/paymentCheck.ts';
+const { historyMissingLatestTx } = payCheck;
 
 const tabUrl = new URL('../src/opendata/crypto/PaymentCheckTab.tsx', import.meta.url);
+const livePanelsUrl = new URL('../src/opendata/crypto/PaymentLivePanels.tsx', import.meta.url);
+const historyUrl = new URL('../src/opendata/crypto/PaymentHistory.tsx', import.meta.url);
 
 test('historyMissingLatestTx detects when 7d history lags behind /live latest payment (R2)', () => {
   // Missing recent payment inside 7d window -> retry needed.
@@ -91,5 +94,105 @@ test('PaymentCheckTab avoids stuck historyLoading on poll error, avoids self-abo
   assert.ok(
     src.includes('missingRetryHashRef'),
     'PaymentCheckTab initial loadLive must also refresh history once when warm cached history is missing d.latest',
+  );
+  assert.ok(
+    src.includes('history_warm === false'),
+    'PaymentCheckTab pollOnce must refresh history when server reports history_warm === false',
+  );
+});
+
+test('shouldHideNoiseRow never hides unverified Solana mints while hiding unrelated other tokens', () => {
+  const fn = (payCheck as Record<string, unknown>).shouldHideNoiseRow as
+    | ((tx: Record<string, unknown>) => boolean)
+    | undefined;
+  assert.equal(typeof fn, 'function', 'shouldHideNoiseRow must be exported from paymentCheck.ts');
+  assert.equal(
+    fn!({ level: 'FINALIZED', token_tier: 'other', flags: [] }),
+    true,
+    'unrelated other tier without risk flags is hidden by default',
+  );
+  assert.equal(
+    fn!({ level: 'FINALIZED', token_tier: 'unverified', flags: [] }),
+    false,
+    'unverified mint tier must never be hidden as noise',
+  );
+  const badge = payCheck.tierBadgeInfo('unverified' as never);
+  assert.match(badge.label, /unverified/i);
+});
+
+test('TRON finalized block=0 and EVM missing-timestamp rows are not mislabeled as 0-conf mempool', () => {
+  const fmtBlock = (payCheck as Record<string, unknown>).formatTxBlockCell as
+    | ((tx: { block: number; level: string }, network: string) => string)
+    | undefined;
+  const fmtTime = (payCheck as Record<string, unknown>).formatTxTimeCell as
+    | ((tx: { timestamp: string; block: number }, network: string) => string)
+    | undefined;
+  const fmtRel = (payCheck as Record<string, unknown>).formatHeadRelation as
+    | ((tx: { block: number; level: string }, network: string, heads?: unknown) => string)
+    | undefined;
+  assert.equal(typeof fmtBlock, 'function');
+  assert.equal(typeof fmtTime, 'function');
+  assert.equal(typeof fmtRel, 'function');
+
+  // Solidified TRON TRC-20 row has block=0 and level=FINALIZED -> never "0 conf (mempool)"
+  assert.doesNotMatch(fmtBlock!({ block: 0, level: 'FINALIZED' }, 'tron'), /mempool|0 conf/i);
+  assert.doesNotMatch(fmtRel!({ block: 0, level: 'FINALIZED' }, 'tron'), /mempool|0 confirmations/i);
+
+  // BTC 0-conf mempool row still shows 0 conf (mempool)
+  assert.equal(fmtBlock!({ block: 0, level: 'DANGER' }, 'btc'), '0 conf (mempool)');
+  assert.equal(fmtTime!({ timestamp: '', block: 0 }, 'btc'), '0 conf');
+
+  // Mined EVM eth_getLogs row without blockTimestamp (block > 0, timestamp == '') shows dash, not '0 conf'
+  assert.equal(fmtTime!({ timestamp: '', block: 21000005 }, 'eth'), '—');
+});
+
+test('computeTxConfirmations returns null when heads.latest === 0 instead of fabricated 1 confirmation', () => {
+  const fn = (payCheck as Record<string, unknown>).computeTxConfirmations as
+    | ((tx: { block: number }, network: string, heads: { latest: number }) => number | null)
+    | undefined;
+  assert.equal(typeof fn, 'function');
+  assert.equal(fn!({ block: 21000000 }, 'eth', { latest: 0 }), null);
+  assert.equal(fn!({ block: 21000000 }, 'eth', { latest: 21000004 }), 5);
+  assert.equal(fn!({ block: 0 }, 'btc', { latest: 970600 }), 0);
+  assert.equal(fn!({ block: 455000000 }, 'sol', { latest: 455000010 }), null);
+});
+
+test('PaymentLatestCard guards empty tx.counterparty, truncation copy is network-aware, and History surfaces secondary source errors & stable row keys', () => {
+  const fmtTrunc = (payCheck as Record<string, unknown>).formatHistoryTruncationNote as
+    | ((network: string, scope: { truncated: boolean; truncated_failed_outgoing?: boolean }) => string)
+    | undefined;
+  const sumSrc = (payCheck as Record<string, unknown>).summarizeHistorySourceErrors as
+    | ((
+        network: string,
+        sources: Array<{ id: string; status: string; error?: string }>,
+      ) => { primaryError: string; degradedNotice: string })
+    | undefined;
+  assert.equal(typeof fmtTrunc, 'function');
+  assert.equal(typeof sumSrc, 'function');
+
+  assert.match(fmtTrunc!('sol', { truncated: true }), /40/);
+  assert.match(fmtTrunc!('btc', { truncated: true }), /200/);
+  assert.match(fmtTrunc!('eth', { truncated: true }), /1,000/);
+  assert.match(fmtTrunc!('tron', { truncated: false, truncated_failed_outgoing: true }), /failed outgoing/i);
+
+  const deg = sumSrc!('eth', [
+    { id: 'blockscout', status: 'ok' },
+    { id: 'rpc', status: 'error', error: 'timeout' },
+    { id: 'local', status: 'error', error: 'unavailable' },
+  ]);
+  assert.equal(deg.primaryError, '');
+  assert.match(deg.degradedNotice, /Chain RPC/i);
+  assert.match(deg.degradedNotice, /Local lists/i);
+
+  const liveSrc = readFileSync(livePanelsUrl, 'utf8');
+  assert.ok(
+    liveSrc.includes('tx.counterparty ?'),
+    'PaymentLatestCard must guard empty tx.counterparty before mounting PayerCleanlinessSection',
+  );
+
+  const histSrc = readFileSync(historyUrl, 'utf8');
+  assert.ok(
+    !histSrc.includes(':${idx}`'),
+    'PaymentHistory rowKey must not append filtered array index :idx',
   );
 });

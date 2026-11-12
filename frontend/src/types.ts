@@ -1965,7 +1965,7 @@ export interface GasLiveData {
 
 export type PaymentAsset = 'USDT' | 'USDC' | 'ETH' | 'TRX' | 'BTC' | 'SOL';
 export type PaymentNetwork = 'tron' | 'eth' | 'arb' | 'op' | 'base' | 'btc' | 'sol';
-export type PaymentTokenTier = 'native' | 'bridged' | 'counterfeit' | 'other';
+export type PaymentTokenTier = 'native' | 'bridged' | 'counterfeit' | 'unverified' | 'other';
 export type PaymentFinalityLevel = 'DANGER' | 'SOFT' | 'SAFE' | 'FINALIZED';
 
 export interface PaymentHeads {
@@ -2030,6 +2030,7 @@ export interface PaymentHistoryScope {
   trc20: number;
   transactions?: number;
   truncated: boolean;
+  truncated_failed_outgoing?: boolean;
 }
 
 export interface PaymentLiveResponse {
@@ -2042,6 +2043,7 @@ export interface PaymentLiveResponse {
   balance: PaymentBalanceRow[];
   balance_error?: string;
   latest: PaymentTx | null;
+  history_warm?: boolean;
   alerts: PaymentAlert[];
   sources: AddressRiskSource[];
 }
