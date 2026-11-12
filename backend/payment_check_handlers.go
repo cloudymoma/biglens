@@ -192,7 +192,7 @@ func (h *APIHandler) getPayRecent(ctx context.Context, blockscoutURL, asset, net
 			txs, err = fetchEVMRecent(ctx, blockscoutURL, asset, network, addr)
 		}
 		if err != nil {
-			return nil, err
+			return txs, err
 		}
 		if h.cache != nil && len(txs) > 0 {
 			h.cache.SetWithTTL(key, clonePayTxs(txs), payRecentCacheTTL)
@@ -200,6 +200,11 @@ func (h *APIHandler) getPayRecent(ctx context.Context, blockscoutURL, asset, net
 		return txs, nil
 	})
 	if err != nil {
+		if v != nil {
+			if partial, ok := v.([]payTx); ok && len(partial) > 0 {
+				return clonePayTxs(partial), err
+			}
+		}
 		return nil, err
 	}
 	return clonePayTxs(v.([]payTx)), nil
@@ -736,7 +741,7 @@ func (h *APIHandler) PaymentCheckHistory(w http.ResponseWriter, r *http.Request)
 			}
 			if err != nil {
 				return &cachedPayHistory{
-					txs:   []payTx{},
+					txs:   clonePayTxs(rawTxs),
 					scope: scope,
 					since: since.Format(time.RFC3339),
 				}, err

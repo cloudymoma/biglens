@@ -1362,6 +1362,12 @@ func mergeTxs(lists ...[]payTx) []payTx {
 				if !out[idx].Failed && tx.Failed {
 					out[idx].Failed = true
 				}
+				if out[idx].TokenTier == tierUnverified && tx.TokenTier != tierUnverified && tx.TokenTier != "" {
+					out[idx].TokenTier = tx.TokenTier
+					if tx.Symbol != "" {
+						out[idx].Symbol = tx.Symbol
+					}
+				}
 				continue
 			}
 			indexByKey[k] = len(out)

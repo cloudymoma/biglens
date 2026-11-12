@@ -6,8 +6,11 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"io"
+	"math/big"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -852,4 +855,377 @@ func TestSolanaPrunedRPCFallsBackToArchivalForRecentAndHistory(t *testing.T) {
 			t.Errorf("txs order = [%s, %s], want [sig_recent_1d, sig_archival_5d]", txs[0].TxHash, txs[1].TxHash)
 		}
 	})
+}
+
+func testSolMintPubkey(idx int) string {
+	var b [32]byte
+	b[0] = 0x55
+	b[1] = 0xaa
+	b[30] = byte(idx >> 8)
+	b[31] = byte(idx & 0xff)
+	return base58Encode(b[:])
+}
+
+func TestSolanaUnknownMintSymbolsChunksOver100AndSurfacesUnverifiedOnFailure(t *testing.T) {
+	const (
+		userAddr     = "depMwrdSqn5y9fDkdotP4iGxTdxSaEHVE6QjnbcEmjN"
+		attackerAddr = "9WzDXwBbmkg8ZTbNMqUxvQRAyrZzDsGYdLVL9zYtAWWM"
+	)
+
+	t.Run("chunks_over_100_mints_for_metaplex_and_token2022", func(t *testing.T) {
+		const totalMints = 105
+		raw := make([]rawSolTransfer, 0, totalMints)
+		mints := make([]string, totalMints)
+		pdaToMint := make(map[string]string, totalMints)
+		for i := range totalMints {
+			m := testSolMintPubkey(i + 1)
+			mints[i] = m
+			pda, err := deriveSolanaMetadataPDA(m)
+			if err != nil {
+				t.Fatalf("deriveSolanaMetadataPDA(%d): %v", i, err)
+			}
+			pdaToMint[pda] = m
+			raw = append(raw, rawSolTransfer{
+				txHash:       "sig_bulk",
+				direction:    "in",
+				timestamp:    "2026-10-20T12:00:00Z",
+				rawAmount:    big.NewInt(1_000_000),
+				decimals:     6,
+				mint:         m,
+				counterparty: attackerAddr,
+				slot:         455000000,
+			})
+		}
+		fakeMetaplexMint := mints[103]
+		fakeToken2022Mint := mints[104]
+		fakeMetaB64 := base64.StdEncoding.EncodeToString(buildMetaplexMetadataBytes("USD Coin", "USDC"))
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var req struct {
+				Method string            `json:"method"`
+				Params []json.RawMessage `json:"params"`
+			}
+			b, _ := io.ReadAll(r.Body)
+			_ = json.Unmarshal(b, &req)
+			if req.Method != "getMultipleAccounts" {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			var keys []string
+			var cfg struct {
+				Encoding string `json:"encoding"`
+			}
+			_ = json.Unmarshal(req.Params[0], &keys)
+			_ = json.Unmarshal(req.Params[1], &cfg)
+			if len(keys) > 100 {
+				w.Write([]byte(`{"jsonrpc":"2.0","id":1,"error":{"code":-32602,"message":"Too many inputs provided; max 100"}}`))
+				return
+			}
+			var vals []string
+			for _, k := range keys {
+				if cfg.Encoding == "base64" {
+					if pdaToMint[k] == fakeMetaplexMint {
+						vals = append(vals, `{"data":["`+fakeMetaB64+`","base64"]}`)
+					} else {
+						vals = append(vals, `null`)
+					}
+				} else {
+					if k == fakeToken2022Mint {
+						vals = append(vals, `{"owner":"`+solanaToken2022ProgramID+`","data":{"program":"spl-token-2022","parsed":{"type":"mint","info":{"decimals":6,"extensions":[{"extension":"tokenMetadata","state":{"symbol":"USDC"}}]}}}}`)
+					} else {
+						vals = append(vals, `null`)
+					}
+				}
+			}
+			w.Write([]byte(`{"jsonrpc":"2.0","id":1,"result":{"context":{"slot":455000010},"value":[` + strings.Join(vals, ",") + `]}}`))
+		}))
+		defer srv.Close()
+
+		txs := finalizeSolanaPayTxs(context.Background(), NewCache(time.Minute), []string{srv.URL}, raw, "USDC")
+		var foundMetaFake, found2022Fake int
+		for _, tx := range txs {
+			switch tx.TokenContract {
+			case fakeMetaplexMint:
+				if tx.TokenTier != tierCounterfeit {
+					t.Errorf("chunk-2 Metaplex fake mint tier = %q, want %q", tx.TokenTier, tierCounterfeit)
+				}
+				foundMetaFake++
+			case fakeToken2022Mint:
+				if tx.TokenTier != tierCounterfeit {
+					t.Errorf("chunk-2 Token-2022 fake mint tier = %q, want %q", tx.TokenTier, tierCounterfeit)
+				}
+				found2022Fake++
+			default:
+				if tx.TokenTier != tierOther {
+					t.Errorf("junk mint %s tier = %q, want %q", tx.TokenContract, tx.TokenTier, tierOther)
+				}
+			}
+		}
+		if foundMetaFake != 1 || found2022Fake != 1 {
+			t.Fatalf("foundMetaFake=%d found2022Fake=%d, want 1 and 1", foundMetaFake, found2022Fake)
+		}
+	})
+
+	t.Run("surfaces_unverified_and_skips_cache_on_metadata_rpc_failure", func(t *testing.T) {
+		fakeMint := testSolMintPubkey(999)
+		attackerATA := testSolMintPubkey(998)
+		userFakeATA := testSolMintPubkey(997)
+		fakeMetaB64 := base64.StdEncoding.EncodeToString(buildMetaplexMetadataBytes("USD Coin", "USDC"))
+		nowSec := time.Now().Unix() - 60
+
+		var failMeta atomic.Bool
+		failMeta.Store(true)
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var req struct {
+				Method string            `json:"method"`
+				Params []json.RawMessage `json:"params"`
+			}
+			b, _ := io.ReadAll(r.Body)
+			_ = json.Unmarshal(b, &req)
+			switch req.Method {
+			case "getSlot":
+				w.Write([]byte(`{"jsonrpc":"2.0","id":1,"result":455000100}`))
+			case "getAccountInfo":
+				w.Write([]byte(`{"jsonrpc":"2.0","id":1,"result":{"context":{"slot":455000100},"value":null}}`))
+			case "getSignaturesForAddress":
+				var target string
+				_ = json.Unmarshal(req.Params[0], &target)
+				if target == userAddr {
+					w.Write([]byte(`{"jsonrpc":"2.0","id":1,"result":[{"signature":"sig_unverified_fake","slot":455000050,"blockTime":` + strconv.FormatInt(nowSec, 10) + `,"err":null}]}`))
+				} else {
+					w.Write([]byte(`{"jsonrpc":"2.0","id":1,"result":[]}`))
+				}
+			case "getTransaction":
+				w.Write([]byte(`{"jsonrpc":"2.0","id":1,"result":{
+					"slot":455000050,"blockTime":` + strconv.FormatInt(nowSec, 10) + `,
+					"transaction":{"message":{
+						"accountKeys":["` + attackerAddr + `","` + attackerATA + `","` + userFakeATA + `","` + solanaTokenProgramID + `"],
+						"instructions":[{"program":"spl-token","parsed":{"type":"transferChecked","info":{
+							"source":"` + attackerATA + `","destination":"` + userFakeATA + `","authority":"` + attackerAddr + `",
+							"mint":"` + fakeMint + `","tokenAmount":{"amount":"5000000000","decimals":6}
+						}}}]
+					}},
+					"meta":{"err":null,"preTokenBalances":[
+						{"accountIndex":1,"mint":"` + fakeMint + `","owner":"` + attackerAddr + `","uiTokenAmount":{"amount":"5000000000","decimals":6}},
+						{"accountIndex":2,"mint":"` + fakeMint + `","owner":"` + userAddr + `","uiTokenAmount":{"amount":"0","decimals":6}}
+					],"postTokenBalances":[
+						{"accountIndex":1,"mint":"` + fakeMint + `","owner":"` + attackerAddr + `","uiTokenAmount":{"amount":"0","decimals":6}},
+						{"accountIndex":2,"mint":"` + fakeMint + `","owner":"` + userAddr + `","uiTokenAmount":{"amount":"5000000000","decimals":6}}
+					]}
+				}}`))
+			case "getMultipleAccounts":
+				if failMeta.Load() {
+					w.WriteHeader(http.StatusBadGateway)
+					return
+				}
+				w.Write([]byte(`{"jsonrpc":"2.0","id":1,"result":{"context":{"slot":455000100},"value":[{"data":["` + fakeMetaB64 + `","base64"]}]}}`))
+			default:
+				w.WriteHeader(http.StatusBadRequest)
+			}
+		}))
+		defer srv.Close()
+
+		h := newTestPaymentAPIHandler(t, map[string][]string{"sol": {srv.URL}}, nil)
+		q := "asset=USDC&network=sol&address=" + userAddr
+
+		// 1. Metadata RPC fails -> row must be surfaced as "unverified" (NOT "other"), solana_rpc source reports error, and history is NOT cached.
+		rec := httptest.NewRecorder()
+		h.PaymentCheckHistory(rec, httptest.NewRequest(http.MethodGet, "/api/opendata/crypto/payment-check/history?"+q, nil))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("history status = %d, body = %s", rec.Code, rec.Body.String())
+		}
+		var histResp payHistoryResponse
+		if err := json.Unmarshal(rec.Body.Bytes(), &histResp); err != nil {
+			t.Fatalf("unmarshal history: %v", err)
+		}
+		if len(histResp.Txs) != 1 || histResp.Txs[0].TokenTier != tierUnverified {
+			t.Fatalf("history txs on metadata RPC failure = %+v, want 1 row with TokenTier=unverified", histResp.Txs)
+		}
+		var solSrc riskSource
+		for _, s := range histResp.Sources {
+			if s.ID == "solana_rpc" {
+				solSrc = s
+			}
+		}
+		if solSrc.Status != "error" {
+			t.Fatalf("solana_rpc source on metadata failure = %+v, want status=error", solSrc)
+		}
+
+		// 2. Metadata RPC recovers -> immediate next call must retry (not serve stale cache) and flag counterfeit.
+		failMeta.Store(false)
+		rec2 := httptest.NewRecorder()
+		h.PaymentCheckHistory(rec2, httptest.NewRequest(http.MethodGet, "/api/opendata/crypto/payment-check/history?"+q, nil))
+		var histResp2 payHistoryResponse
+		_ = json.Unmarshal(rec2.Body.Bytes(), &histResp2)
+		if len(histResp2.Txs) != 1 || histResp2.Txs[0].TokenTier != tierCounterfeit {
+			t.Fatalf("history txs after metadata RPC recovery = %+v, want tierCounterfeit", histResp2.Txs)
+		}
+	})
+}
+
+func TestSolanaZeroDecimalSPLTokenNotClobbered(t *testing.T) {
+	const (
+		userAddr     = "depMwrdSqn5y9fDkdotP4iGxTdxSaEHVE6QjnbcEmjN"
+		attackerAddr = "9WzDXwBbmkg8ZTbNMqUxvQRAyrZzDsGYdLVL9zYtAWWM"
+	)
+	zeroMint := testSolMintPubkey(501)
+	zeroMintDelta := testSolMintPubkey(502)
+	srcATA := testSolMintPubkey(503)
+	dstATA := testSolMintPubkey(504)
+	bt := int64(1791448500)
+
+	var tx solTxResult
+	tx.Slot = 455000200
+	tx.BlockTime = &bt
+	rawJSON := `{
+		"slot":455000200,
+		"blockTime":1791448500,
+		"transaction":{"message":{
+			"accountKeys":["` + attackerAddr + `","` + srcATA + `","` + dstATA + `","` + solanaTokenProgramID + `"],
+			"instructions":[{
+				"program":"spl-token",
+				"parsed":{"type":"transferChecked","info":{
+					"source":"` + srcATA + `",
+					"destination":"` + dstATA + `",
+					"authority":"` + attackerAddr + `",
+					"mint":"` + zeroMint + `",
+					"tokenAmount":{"amount":"100000000","decimals":0}
+				}}
+			}]
+		}},
+		"meta":{
+			"err":null,
+			"preTokenBalances":[
+				{"accountIndex":1,"mint":"` + zeroMint + `","owner":"` + attackerAddr + `","uiTokenAmount":{"amount":"100000000","decimals":0}},
+				{"accountIndex":2,"mint":"` + zeroMint + `","owner":"` + userAddr + `","uiTokenAmount":{"amount":"0","decimals":0}},
+				{"accountIndex":1,"mint":"` + zeroMintDelta + `","owner":"` + attackerAddr + `","uiTokenAmount":{"amount":"50000","decimals":0}},
+				{"accountIndex":2,"mint":"` + zeroMintDelta + `","owner":"` + userAddr + `","uiTokenAmount":{"amount":"0","decimals":0}}
+			],
+			"postTokenBalances":[
+				{"accountIndex":1,"mint":"` + zeroMint + `","owner":"` + attackerAddr + `","uiTokenAmount":{"amount":"0","decimals":0}},
+				{"accountIndex":2,"mint":"` + zeroMint + `","owner":"` + userAddr + `","uiTokenAmount":{"amount":"100000000","decimals":0}},
+				{"accountIndex":1,"mint":"` + zeroMintDelta + `","owner":"` + attackerAddr + `","uiTokenAmount":{"amount":"0","decimals":0}},
+				{"accountIndex":2,"mint":"` + zeroMintDelta + `","owner":"` + userAddr + `","uiTokenAmount":{"amount":"50000","decimals":0}}
+			]
+		}
+	}`
+	if err := json.Unmarshal([]byte(rawJSON), &tx); err != nil {
+		t.Fatalf("unmarshal tx: %v", err)
+	}
+	transfers := parseSolTxTransfers("sig_zero_dec", &tx, "USDC", userAddr)
+	if len(transfers) != 2 {
+		t.Fatalf("len(transfers) = %d, want 2: %+v", len(transfers), transfers)
+	}
+	for _, tr := range transfers {
+		if tr.decimals != 0 {
+			t.Errorf("mint %s decimals = %d, want 0 (must not clobber 0-decimal SPL tokens to 6)", tr.mint, tr.decimals)
+		}
+	}
+}
+
+func TestSolanaHistoryProtectsATASignaturesBeyondSixWhenWalletNoisy(t *testing.T) {
+	const userAddr = "6zZYgaSgSKtHT75tgMujtijKvFYmPSrkQMpSUMaVfgn3"
+	userATA, err := deriveSolanaATA(userAddr, "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v")
+	if err != nil {
+		t.Fatalf("deriveSolanaATA: %v", err)
+	}
+	sinceUnix := int64(1790900000)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Params []json.RawMessage `json:"params"`
+		}
+		b, _ := io.ReadAll(r.Body)
+		_ = json.Unmarshal(b, &req)
+		var target string
+		_ = json.Unmarshal(req.Params[0], &target)
+		var rows []string
+		if target == userATA {
+			for i := range 12 {
+				rows = append(rows, `{"signature":"ata_sig_`+strconv.Itoa(i)+`","slot":`+strconv.Itoa(400+i)+`,"blockTime":1791000000,"err":null}`)
+			}
+		} else {
+			for i := range 35 {
+				rows = append(rows, `{"signature":"wallet_spam_`+strconv.Itoa(i)+`","slot":`+strconv.Itoa(500+i)+`,"blockTime":1791100000,"err":null}`)
+			}
+		}
+		w.Write([]byte(`{"jsonrpc":"2.0","id":1,"result":[` + strings.Join(rows, ",") + `]}`))
+	}))
+	defer srv.Close()
+
+	sigs, trunc, err := collectSolanaSignatures(context.Background(), []string{srv.URL}, "USDC", userAddr, sinceUnix, paySolHistoryMaxTxs, paySolSigPageSize)
+	if err != nil {
+		t.Fatalf("collectSolanaSignatures error: %v", err)
+	}
+	if !trunc {
+		t.Errorf("trunc = false, want true when 47 sigs > 40 cap")
+	}
+	ataKept := 0
+	for _, s := range sigs {
+		if strings.HasPrefix(s.Signature, "ata_sig_") {
+			ataKept++
+		}
+	}
+	if ataKept != 12 {
+		t.Fatalf("kept %d/12 canonical ATA signatures in /history (got %d total), want all 12 preserved instead of capped at 6", ataKept, len(sigs))
+	}
+}
+
+func TestSolanaHistoryPreservesPrimarySignaturesWhenArchivalFails(t *testing.T) {
+	const (
+		userAddr = "6zZYgaSgSKtHT75tgMujtijKvFYmPSrkQMpSUMaVfgn3"
+		userATA  = "G2vVEULz7dmTkbRNsfzx2MwG2rER8ABHERbBM7rSJvvX"
+		peerAddr = "9WzDXwBbmkg8ZTbNMqUxvQRAyrZzDsGYdLVL9zYtAWWM"
+		peerATA  = "5Q544fKrFoe6tsEbD7S8EmxGTJYAKtTVhAW5Q5pge4j1"
+		usdcMint = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v"
+	)
+	since := time.Unix(1790900000, 0).UTC()
+
+	pruned := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Method string            `json:"method"`
+			Params []json.RawMessage `json:"params"`
+		}
+		b, _ := io.ReadAll(r.Body)
+		_ = json.Unmarshal(b, &req)
+		switch req.Method {
+		case "getSignaturesForAddress":
+			var target string
+			_ = json.Unmarshal(req.Params[0], &target)
+			if target == userATA {
+				w.Write([]byte(`{"jsonrpc":"2.0","id":1,"result":[{"signature":"sig_primary_1","slot":455100000,"blockTime":1791400000,"err":null}]}`))
+			} else {
+				w.Write([]byte(`{"jsonrpc":"2.0","id":1,"result":[]}`))
+			}
+		case "getTransaction":
+			w.Write([]byte(`{"jsonrpc":"2.0","id":1,"result":{
+				"slot":455100000,"blockTime":1791400000,
+				"transaction":{"message":{
+					"accountKeys":["` + peerAddr + `","` + peerATA + `","` + userATA + `","` + solanaTokenProgramID + `"],
+					"instructions":[{"program":"spl-token","parsed":{"type":"transferChecked","info":{
+						"source":"` + peerATA + `","destination":"` + userATA + `","authority":"` + peerAddr + `",
+						"mint":"` + usdcMint + `","tokenAmount":{"amount":"25000000","decimals":6}
+					}}}]
+				}},
+				"meta":{"err":null}
+			}}`))
+		default:
+			w.WriteHeader(http.StatusBadRequest)
+		}
+	}))
+	defer pruned.Close()
+
+	archivalDown := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusBadGateway)
+	}))
+	defer archivalDown.Close()
+
+	txs, scope, err := fetchSolanaHistory(context.Background(), NewCache(time.Minute), []string{pruned.URL, archivalDown.URL}, "USDC", userAddr, since, payHeads{Finalized: 455192300})
+	if err != nil {
+		t.Fatalf("fetchSolanaHistory should preserve primary signatures when archival continuation fails, got error: %v", err)
+	}
+	if len(txs) != 1 || txs[0].TxHash != "sig_primary_1" || !scope.Truncated {
+		t.Fatalf("got txs=%+v scope=%+v, want 1 tx (sig_primary_1) with scope.Truncated=true", txs, scope)
+	}
 }

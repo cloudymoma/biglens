@@ -25,6 +25,7 @@ const (
 	paySolSigPageSize           = 50
 	paySolTxConcurrency         = 6
 	paySolArchivalTxConcurrency = 3
+	paySolMaxMultipleAccounts   = 100
 	paySolFinalizedTxTTL        = 10 * time.Minute
 	paySolMintMetaTTL           = 1 * time.Hour
 )
@@ -133,6 +134,7 @@ func fetchSolanaSigsTarget(ctx context.Context, rpcs []string, target string, si
 	var kept []solSigRow
 	var before string
 	truncated := false
+	sawValidPage := false
 	rpcIdx := 0
 
 	for rpcIdx < len(rpcs) {
@@ -149,13 +151,22 @@ func fetchSolanaSigsTarget(ctx context.Context, rpcs []string, target string, si
 		}
 		res, usedOffset, code := solanaRPCFailoverIdx(ctx, rpcs[rpcIdx:], "getSignaturesForAddress", target, cfg)
 		if code != "" {
+			if sinceUnix > 0 && sawValidPage {
+				truncated = true
+				break
+			}
 			return nil, false, code
 		}
 		rpcIdx += usedOffset
 		var page []solSigRow
 		if err := json.Unmarshal(res, &page); err != nil {
+			if sinceUnix > 0 && sawValidPage {
+				truncated = true
+				break
+			}
 			return nil, false, "bad_response"
 		}
+		sawValidPage = true
 
 		reachedSince := false
 		for _, r := range page {
@@ -283,16 +294,21 @@ func collectSolanaSignatures(ctx context.Context, rpcs []string, asset, addr str
 	}
 	if len(merged) > effectiveMaxKeep {
 		if len(targets) > 1 {
-			var ataTop, walletRest []solSigRow
+			var allATA, allWallet []solSigRow
 			for _, r := range merged {
-				if ataSigs[r.Signature] && len(ataTop) < min(effectiveMaxKeep, paySolArchivalRecentMaxTxs) {
-					ataTop = append(ataTop, r)
+				if ataSigs[r.Signature] {
+					allATA = append(allATA, r)
 				} else {
-					walletRest = append(walletRest, r)
+					allWallet = append(allWallet, r)
 				}
 			}
-			need := effectiveMaxKeep - len(ataTop)
-			merged = append(ataTop, walletRest[:min(need, len(walletRest))]...)
+			ataCap := min(effectiveMaxKeep, paySolArchivalRecentMaxTxs)
+			if sinceUnix > 0 {
+				ataCap = max(0, effectiveMaxKeep-min(len(allWallet), paySolArchivalRecentMaxTxs))
+			}
+			keptATA := allATA[:min(ataCap, len(allATA))]
+			need := effectiveMaxKeep - len(keptATA)
+			merged = append(slices.Clone(keptATA), allWallet[:min(need, len(allWallet))]...)
 			sort.Slice(merged, func(i, j int) bool {
 				if merged[i].Slot != merged[j].Slot {
 					return merged[i].Slot > merged[j].Slot
@@ -565,12 +581,13 @@ func parseSolTxTransfers(sig string, tx *solTxResult, asset, addr string) []rawS
 		}
 
 		amtStr := parsed.Info.Amount
-		dec := mintDecimals[mint]
+		dec, hasDec := mintDecimals[mint]
 		if parsed.Info.TokenAmount != nil {
 			amtStr = parsed.Info.TokenAmount.Amount
 			dec = parsed.Info.TokenAmount.Decimals
+			hasDec = true
 		}
-		if dec <= 0 {
+		if !hasDec || dec < 0 || dec > 36 {
 			dec = 6
 		}
 		rawAmt, ok := new(big.Int).SetString(strings.TrimSpace(amtStr), 10)
@@ -658,8 +675,8 @@ func parseSolTxTransfers(sig string, tx *solTxResult, asset, addr string) []rawS
 					}
 				}
 			}
-			dec := mintDecimals[k.mint]
-			if dec <= 0 {
+			dec, hasDec := mintDecimals[k.mint]
+			if !hasDec || dec < 0 || dec > 36 {
 				dec = 6
 			}
 			out = append(out, rawSolTransfer{
@@ -679,10 +696,12 @@ func parseSolTxTransfers(sig string, tx *solTxResult, asset, addr string) []rawS
 	return out
 }
 
-func resolveSolanaUnknownMintSymbols(ctx context.Context, cache *Cache, rpcs []string, mints []string) map[string]string {
+func resolveSolanaUnknownMintSymbols(ctx context.Context, cache *Cache, rpcs []string, mints []string) (map[string]string, map[string]bool, string) {
 	symbols := make(map[string]string, len(mints))
+	unverified := make(map[string]bool)
 	var uncachedMints []string
 	var uncachedPDAs []string
+	var noMetaplex []string
 
 	for _, mint := range mints {
 		if mint == "" {
@@ -696,118 +715,184 @@ func resolveSolanaUnknownMintSymbols(ctx context.Context, cache *Cache, rpcs []s
 		}
 		pda, err := deriveSolanaMetadataPDA(mint)
 		if err != nil {
+			noMetaplex = append(noMetaplex, mint)
 			continue
 		}
 		uncachedMints = append(uncachedMints, mint)
 		uncachedPDAs = append(uncachedPDAs, pda)
 	}
 
-	if len(uncachedPDAs) == 0 || len(rpcs) == 0 {
-		return symbols
+	if len(uncachedMints) == 0 && len(noMetaplex) == 0 {
+		return symbols, unverified, ""
 	}
-
-	res, code := solanaRPCFailover(ctx, rpcs, "getMultipleAccounts", uncachedPDAs, map[string]any{
-		"encoding":   "base64",
-		"commitment": "confirmed",
-	})
-	if code != "" {
-		return symbols
-	}
-	var out struct {
-		Value []*struct {
-			Data []string `json:"data"`
-		} `json:"value"`
-	}
-	if err := json.Unmarshal(res, &out); err != nil {
-		return symbols
-	}
-
-	var noMetaplex []string
-	for i, mint := range uncachedMints {
-		var sym string
-		if i < len(out.Value) && out.Value[i] != nil && len(out.Value[i].Data) >= 1 {
-			if raw, err := base64.StdEncoding.DecodeString(out.Value[i].Data[0]); err == nil {
-				sym = parseMetaplexSymbol(raw)
-			}
+	if len(rpcs) == 0 {
+		for _, m := range uncachedMints {
+			unverified[m] = true
 		}
-		symbols[mint] = sym
-		if sym == "" {
-			noMetaplex = append(noMetaplex, mint)
+		for _, m := range noMetaplex {
+			unverified[m] = true
+		}
+		return symbols, unverified, "not_configured"
+	}
+
+	var firstErrCode string
+	recordErr := func(code string) {
+		if firstErrCode == "" && code != "" {
+			firstErrCode = code
+		}
+	}
+
+	for start := 0; start < len(uncachedPDAs); start += paySolMaxMultipleAccounts {
+		end := min(start+paySolMaxMultipleAccounts, len(uncachedPDAs))
+		chunkMints := uncachedMints[start:end]
+		chunkPDAs := uncachedPDAs[start:end]
+
+		res, code := solanaRPCFailover(ctx, rpcs, "getMultipleAccounts", chunkPDAs, map[string]any{
+			"encoding":   "base64",
+			"commitment": "confirmed",
+		})
+		if code != "" {
+			recordErr(code)
+			for _, m := range chunkMints {
+				unverified[m] = true
+			}
+			continue
+		}
+		var out struct {
+			Value []*struct {
+				Data []string `json:"data"`
+			} `json:"value"`
+		}
+		if err := json.Unmarshal(res, &out); err != nil || len(out.Value) != len(chunkMints) {
+			recordErr("bad_response")
+			for _, m := range chunkMints {
+				unverified[m] = true
+			}
+			continue
+		}
+		for i, mint := range chunkMints {
+			var sym string
+			if out.Value[i] != nil && len(out.Value[i].Data) >= 1 {
+				if raw, err := base64.StdEncoding.DecodeString(out.Value[i].Data[0]); err == nil {
+					sym = parseMetaplexSymbol(raw)
+				}
+			}
+			symbols[mint] = sym
+			if sym == "" {
+				noMetaplex = append(noMetaplex, mint)
+			}
 		}
 	}
 
 	// Token-2022 mints keep their symbol in the mint's tokenMetadata extension
-	// instead of a Metaplex PDA. On RPC failure leave them uncached so the next
-	// request retries.
-	inline, ok := fetchSolanaToken2022Symbols(ctx, rpcs, noMetaplex)
-	for _, mint := range uncachedMints {
+	// instead of a Metaplex PDA. On RPC failure leave them uncached and unverified
+	// so the next request retries instead of failing open as tierOther.
+	inline, failed2022, code2022 := fetchSolanaToken2022Symbols(ctx, rpcs, noMetaplex)
+	recordErr(code2022)
+	for m := range failed2022 {
+		unverified[m] = true
+	}
+
+	allChecked := append(slices.Clone(uncachedMints), noMetaplex...)
+	cachedDone := make(map[string]bool, len(allChecked))
+	for _, mint := range allChecked {
+		if cachedDone[mint] {
+			continue
+		}
+		cachedDone[mint] = true
 		if sym := inline[mint]; sym != "" {
 			symbols[mint] = sym
 		}
-		if symbols[mint] == "" && !ok {
+		if unverified[mint] {
 			continue
 		}
 		if cache != nil {
 			cache.SetWithTTL("sol:mintmeta:"+mint, symbols[mint], paySolMintMetaTTL)
 		}
 	}
-	return symbols
+	return symbols, unverified, firstErrCode
 }
 
 // fetchSolanaToken2022Symbols reads the tokenMetadata extension symbol of each
-// mint with one getMultipleAccounts call. ok is false when the call failed.
-func fetchSolanaToken2022Symbols(ctx context.Context, rpcs []string, mints []string) (map[string]string, bool) {
+// mint in <=100-pubkey getMultipleAccounts chunks, returning resolved symbols,
+// any mints whose chunk failed, and the first error code.
+func fetchSolanaToken2022Symbols(ctx context.Context, rpcs []string, mints []string) (map[string]string, map[string]bool, string) {
 	if len(mints) == 0 {
-		return nil, true
-	}
-	res, code := solanaRPCFailover(ctx, rpcs, "getMultipleAccounts", mints, map[string]any{
-		"encoding":   "jsonParsed",
-		"commitment": "confirmed",
-	})
-	if code != "" {
-		return nil, false
-	}
-	var out struct {
-		Value []*struct {
-			Data json.RawMessage `json:"data"`
-		} `json:"value"`
-	}
-	if err := json.Unmarshal(res, &out); err != nil {
-		return nil, false
+		return nil, nil, ""
 	}
 	symbols := make(map[string]string, len(mints))
-	for i, mint := range mints {
-		if i >= len(out.Value) || out.Value[i] == nil {
+	failed := make(map[string]bool)
+	var firstErrCode string
+
+	for start := 0; start < len(mints); start += paySolMaxMultipleAccounts {
+		end := min(start+paySolMaxMultipleAccounts, len(mints))
+		chunk := mints[start:end]
+
+		res, code := solanaRPCFailover(ctx, rpcs, "getMultipleAccounts", chunk, map[string]any{
+			"encoding":   "jsonParsed",
+			"commitment": "confirmed",
+		})
+		if code != "" {
+			if firstErrCode == "" {
+				firstErrCode = code
+			}
+			for _, m := range chunk {
+				failed[m] = true
+			}
 			continue
 		}
-		// Non-parsable accounts come back as a ["<base64>", "base64"] array.
-		var data struct {
-			Parsed struct {
-				Info struct {
-					Extensions []struct {
-						Extension string `json:"extension"`
-						State     struct {
-							Symbol string `json:"symbol"`
-						} `json:"state"`
-					} `json:"extensions"`
-				} `json:"info"`
-			} `json:"parsed"`
+		var out struct {
+			Value []*struct {
+				Data json.RawMessage `json:"data"`
+			} `json:"value"`
 		}
-		if json.Unmarshal(out.Value[i].Data, &data) != nil {
+		if err := json.Unmarshal(res, &out); err != nil || len(out.Value) != len(chunk) {
+			if firstErrCode == "" {
+				firstErrCode = "bad_response"
+			}
+			for _, m := range chunk {
+				failed[m] = true
+			}
 			continue
 		}
-		for _, ext := range data.Parsed.Info.Extensions {
-			if ext.Extension == "tokenMetadata" {
-				symbols[mint] = strings.TrimSpace(strings.TrimRight(ext.State.Symbol, "\x00"))
+		for i, mint := range chunk {
+			if out.Value[i] == nil {
+				continue
+			}
+			// Non-parsable accounts come back as a ["<base64>", "base64"] array.
+			var data struct {
+				Parsed struct {
+					Info struct {
+						Extensions []struct {
+							Extension string `json:"extension"`
+							State     struct {
+								Symbol string `json:"symbol"`
+							} `json:"state"`
+						} `json:"extensions"`
+					} `json:"info"`
+				} `json:"parsed"`
+			}
+			if json.Unmarshal(out.Value[i].Data, &data) != nil {
+				continue
+			}
+			for _, ext := range data.Parsed.Info.Extensions {
+				if ext.Extension == "tokenMetadata" {
+					symbols[mint] = strings.TrimSpace(strings.TrimRight(ext.State.Symbol, "\x00"))
+				}
 			}
 		}
 	}
-	return symbols, true
+	return symbols, failed, firstErrCode
 }
 
 func finalizeSolanaPayTxs(ctx context.Context, cache *Cache, rpcs []string, raw []rawSolTransfer, asset string) []payTx {
+	txs, _ := finalizeSolanaPayTxsWithErr(ctx, cache, rpcs, raw, asset)
+	return txs
+}
+
+func finalizeSolanaPayTxsWithErr(ctx context.Context, cache *Cache, rpcs []string, raw []rawSolTransfer, asset string) ([]payTx, error) {
 	if len(raw) == 0 {
-		return nil
+		return nil, nil
 	}
 	info := chains["sol"]
 
@@ -822,7 +907,7 @@ func finalizeSolanaPayTxs(ctx context.Context, cache *Cache, rpcs []string, raw 
 			unknownMints = append(unknownMints, r.mint)
 		}
 	}
-	mintSymbols := resolveSolanaUnknownMintSymbols(ctx, cache, rpcs, unknownMints)
+	mintSymbols, unverifiedMints, metaErrCode := resolveSolanaUnknownMintSymbols(ctx, cache, rpcs, unknownMints)
 
 	out := make([]payTx, 0, len(raw))
 	for _, r := range raw {
@@ -839,6 +924,9 @@ func finalizeSolanaPayTxs(ctx context.Context, cache *Cache, rpcs []string, raw 
 				} else {
 					tier = tierOther
 				}
+			} else if unverifiedMints[r.mint] {
+				symbol = r.mint[:min(6, len(r.mint))]
+				tier = tierUnverified
 			} else {
 				sym := mintSymbols[r.mint]
 				if sym != "" && normalizeMimicSymbol(sym) == asset {
@@ -871,7 +959,10 @@ func finalizeSolanaPayTxs(ctx context.Context, cache *Cache, rpcs []string, raw 
 		})
 	}
 	sortPayTxsDesc(out)
-	return out
+	if metaErrCode != "" {
+		return out, errors.New(metaErrCode)
+	}
+	return out, nil
 }
 
 // fetchSolanaRecent fetches up to paySolRecentMaxTxs recent transactions for /live.
@@ -899,7 +990,7 @@ func fetchSolanaRecent(ctx context.Context, cache *Cache, rpcs []string, asset, 
 	for i, tx := range details {
 		raw = append(raw, parseSolTxTransfers(sigs[i].Signature, tx, asset, addr)...)
 	}
-	return finalizeSolanaPayTxs(ctx, cache, rpcs, raw, asset), nil
+	return finalizeSolanaPayTxsWithErr(ctx, cache, rpcs, raw, asset)
 }
 
 // fetchSolanaHistory fetches up to paySolHistoryMaxTxs transactions across the
@@ -931,5 +1022,6 @@ func fetchSolanaHistory(ctx context.Context, cache *Cache, rpcs []string, asset,
 	for i, tx := range details {
 		raw = append(raw, parseSolTxTransfers(sigs[i].Signature, tx, asset, addr)...)
 	}
-	return finalizeSolanaPayTxs(ctx, cache, rpcs, raw, asset), scope, nil
+	txs, metaErr := finalizeSolanaPayTxsWithErr(ctx, cache, rpcs, raw, asset)
+	return txs, scope, metaErr
 }

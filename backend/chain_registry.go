@@ -97,6 +97,7 @@ const (
 	tierNative      tokenTier = "native"
 	tierBridged     tokenTier = "bridged"
 	tierCounterfeit tokenTier = "counterfeit"
+	tierUnverified  tokenTier = "unverified"
 	tierOther       tokenTier = "other"
 )
 

@@ -340,3 +340,18 @@ func TestFetchSolanaBalancesNativeAndSPL(t *testing.T) {
 		t.Fatalf("Solana USDC balance row = %+v, want Finalized=0 SafeDelta=+25 LatestDelta=+5.5", usdcRows)
 	}
 }
+
+func TestFetchSolanaBalancesUninitializedATADustedWithSOL(t *testing.T) {
+	const solAddr = "depMwrdSqn5y9fDkdotP4iGxTdxSaEHVE6QjnbcEmjN"
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// System-Program account holding lamports dust before SPL ATA initialization:
+		// jsonParsed returns `"data": ["", "base64"]` (array, not parsed object).
+		w.Write([]byte(`{"jsonrpc":"2.0","id":1,"result":{"context":{"slot":454804685},"value":{"data":["","base64"],"executable":false,"lamports":890880,"owner":"11111111111111111111111111111111"}}}`))
+	}))
+	defer srv.Close()
+
+	rows := fetchSolanaBalances(context.Background(), []string{srv.URL}, "USDC", solAddr)
+	if len(rows) != 1 || rows[0].Error != "" || rows[0].Finalized != "0" || rows[0].SafeDelta != "0" || rows[0].LatestDelta != "0" {
+		t.Fatalf("SOL-dusted uninitialized ATA balance = %+v, want Finalized=0 with no error", rows)
+	}
+}

@@ -542,15 +542,8 @@ func fetchSolanaSPLBalanceOnce(ctx context.Context, rpcs []string, ata, commitme
 	}
 	var out struct {
 		Value *struct {
-			Data struct {
-				Parsed struct {
-					Info struct {
-						TokenAmount struct {
-							Amount string `json:"amount"`
-						} `json:"tokenAmount"`
-					} `json:"info"`
-				} `json:"parsed"`
-			} `json:"data"`
+			Owner string          `json:"owner"`
+			Data  json.RawMessage `json:"data"`
 		} `json:"value"`
 	}
 	if err := json.Unmarshal(res, &out); err != nil {
@@ -559,7 +552,26 @@ func fetchSolanaSPLBalanceOnce(ctx context.Context, rpcs []string, ata, commitme
 	if out.Value == nil {
 		return big.NewInt(0), ""
 	}
-	n, ok := new(big.Int).SetString(strings.TrimSpace(out.Value.Data.Parsed.Info.TokenAmount.Amount), 10)
+	if out.Value.Owner == solanaSystemProgramID {
+		var rawData []string
+		if err := json.Unmarshal(out.Value.Data, &rawData); err == nil && len(rawData) >= 1 && rawData[0] == "" {
+			return big.NewInt(0), ""
+		}
+		return nil, "bad_response"
+	}
+	var parsedData struct {
+		Parsed struct {
+			Info struct {
+				TokenAmount struct {
+					Amount string `json:"amount"`
+				} `json:"tokenAmount"`
+			} `json:"info"`
+		} `json:"parsed"`
+	}
+	if err := json.Unmarshal(out.Value.Data, &parsedData); err != nil {
+		return nil, "bad_response"
+	}
+	n, ok := new(big.Int).SetString(strings.TrimSpace(parsedData.Parsed.Info.TokenAmount.Amount), 10)
 	if !ok {
 		return nil, "bad_response"
 	}
