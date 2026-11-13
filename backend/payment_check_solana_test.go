@@ -1180,7 +1180,8 @@ func TestSolanaHistoryPreservesPrimarySignaturesWhenArchivalFails(t *testing.T) 
 		peerATA  = "5Q544fKrFoe6tsEbD7S8EmxGTJYAKtTVhAW5Q5pge4j1"
 		usdcMint = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v"
 	)
-	since := time.Unix(1790900000, 0).UTC()
+	nowSec := time.Now().UTC().Unix() - 3600
+	since := time.Unix(nowSec-5*86400, 0).UTC()
 
 	pruned := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var req struct {
@@ -1190,17 +1191,19 @@ func TestSolanaHistoryPreservesPrimarySignaturesWhenArchivalFails(t *testing.T) 
 		b, _ := io.ReadAll(r.Body)
 		_ = json.Unmarshal(b, &req)
 		switch req.Method {
+		case "getSlot":
+			w.Write([]byte(`{"jsonrpc":"2.0","id":1,"result":455192300}`))
 		case "getSignaturesForAddress":
 			var target string
 			_ = json.Unmarshal(req.Params[0], &target)
 			if target == userATA {
-				w.Write([]byte(`{"jsonrpc":"2.0","id":1,"result":[{"signature":"sig_primary_1","slot":455100000,"blockTime":1791400000,"err":null}]}`))
+				w.Write([]byte(`{"jsonrpc":"2.0","id":1,"result":[{"signature":"sig_primary_1","slot":455100000,"blockTime":` + strconv.FormatInt(nowSec, 10) + `,"err":null}]}`))
 			} else {
 				w.Write([]byte(`{"jsonrpc":"2.0","id":1,"result":[]}`))
 			}
 		case "getTransaction":
 			w.Write([]byte(`{"jsonrpc":"2.0","id":1,"result":{
-				"slot":455100000,"blockTime":1791400000,
+				"slot":455100000,"blockTime":` + strconv.FormatInt(nowSec, 10) + `,
 				"transaction":{"message":{
 					"accountKeys":["` + peerAddr + `","` + peerATA + `","` + userATA + `","` + solanaTokenProgramID + `"],
 					"instructions":[{"program":"spl-token","parsed":{"type":"transferChecked","info":{
@@ -1222,10 +1225,33 @@ func TestSolanaHistoryPreservesPrimarySignaturesWhenArchivalFails(t *testing.T) 
 	defer archivalDown.Close()
 
 	txs, scope, err := fetchSolanaHistory(context.Background(), NewCache(time.Minute), []string{pruned.URL, archivalDown.URL}, "USDC", userAddr, since, payHeads{Finalized: 455192300})
-	if err != nil {
-		t.Fatalf("fetchSolanaHistory should preserve primary signatures when archival continuation fails, got error: %v", err)
+	if err == nil || err.Error() != "upstream_http_502" {
+		t.Fatalf("fetchSolanaHistory archival continuation failure err = %v, want upstream_http_502", err)
 	}
-	if len(txs) != 1 || txs[0].TxHash != "sig_primary_1" || !scope.Truncated {
-		t.Fatalf("got txs=%+v scope=%+v, want 1 tx (sig_primary_1) with scope.Truncated=true", txs, scope)
+	if len(txs) != 1 || txs[0].TxHash != "sig_primary_1" || scope.Truncated {
+		t.Fatalf("got txs=%+v scope=%+v, want 1 tx (sig_primary_1) with scope.Truncated=false", txs, scope)
+	}
+
+	h := newTestPaymentAPIHandler(t, map[string][]string{"sol": {pruned.URL, archivalDown.URL}}, nil)
+	rec := httptest.NewRecorder()
+	h.PaymentCheckHistory(rec, httptest.NewRequest(http.MethodGet, "/api/opendata/crypto/payment-check/history?asset=USDC&network=sol&address="+userAddr, nil))
+	var histResp payHistoryResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &histResp); err != nil {
+		t.Fatalf("unmarshal history: %v", err)
+	}
+	if len(histResp.Txs) != 1 || histResp.Txs[0].TxHash != "sig_primary_1" {
+		t.Fatalf("handler Txs = %+v, want [sig_primary_1] preserved", histResp.Txs)
+	}
+	if histResp.Scope.Truncated {
+		t.Fatalf("handler Scope.Truncated = true, want false (archival RPC error is not a 40-tx cap truncation)")
+	}
+	var solSrc riskSource
+	for _, s := range histResp.Sources {
+		if s.ID == "solana_rpc" {
+			solSrc = s
+		}
+	}
+	if solSrc.Status != "error" || solSrc.Error != "upstream_http_502" {
+		t.Fatalf("solana_rpc source = %+v, want status=error error=upstream_http_502", solSrc)
 	}
 }

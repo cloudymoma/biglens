@@ -130,11 +130,12 @@ func (tx *solTxResult) flatInstructions() []solInstruction {
 	return out
 }
 
-func fetchSolanaSigsTarget(ctx context.Context, rpcs []string, target string, sinceUnix int64, maxKeep int, pageLimit int) ([]solSigRow, bool, string) {
+func fetchSolanaSigsTarget(ctx context.Context, rpcs []string, target string, sinceUnix int64, maxKeep int, pageLimit int) ([]solSigRow, bool, bool, string) {
 	var kept []solSigRow
 	var before string
 	truncated := false
 	sawValidPage := false
+	var partialErrCode string
 	rpcIdx := 0
 
 	for rpcIdx < len(rpcs) {
@@ -152,19 +153,19 @@ func fetchSolanaSigsTarget(ctx context.Context, rpcs []string, target string, si
 		res, usedOffset, code := solanaRPCFailoverIdx(ctx, rpcs[rpcIdx:], "getSignaturesForAddress", target, cfg)
 		if code != "" {
 			if sinceUnix > 0 && sawValidPage {
-				truncated = true
+				partialErrCode = code
 				break
 			}
-			return nil, false, code
+			return nil, false, false, code
 		}
 		rpcIdx += usedOffset
 		var page []solSigRow
 		if err := json.Unmarshal(res, &page); err != nil {
 			if sinceUnix > 0 && sawValidPage {
-				truncated = true
+				partialErrCode = "bad_response"
 				break
 			}
-			return nil, false, "bad_response"
+			return nil, false, false, "bad_response"
 		}
 		sawValidPage = true
 
@@ -213,7 +214,7 @@ func fetchSolanaSigsTarget(ctx context.Context, rpcs []string, target string, si
 		kept = kept[:maxKeep]
 		truncated = true
 	}
-	return kept, truncated, ""
+	return kept, truncated, partialErrCode != "", partialErrCode
 }
 
 func collectSolanaSignatures(ctx context.Context, rpcs []string, asset, addr string, sinceUnix int64, maxKeep int, pageLimit int) ([]solSigRow, bool, error) {
@@ -227,9 +228,10 @@ func collectSolanaSignatures(ctx context.Context, rpcs []string, asset, addr str
 	}
 
 	type targetRes struct {
-		rows  []solSigRow
-		trunc bool
-		code  string
+		rows    []solSigRow
+		trunc   bool
+		partial bool
+		code    string
 	}
 	results := make([]targetRes, len(targets))
 	var wg sync.WaitGroup
@@ -237,15 +239,19 @@ func collectSolanaSignatures(ctx context.Context, rpcs []string, asset, addr str
 		wg.Add(1)
 		go func(i int, tgt string) {
 			defer wg.Done()
-			rows, trunc, code := fetchSolanaSigsTarget(ctx, rpcs, tgt, sinceUnix, maxKeep, pageLimit)
-			results[i] = targetRes{rows: rows, trunc: trunc, code: code}
+			rows, trunc, partial, code := fetchSolanaSigsTarget(ctx, rpcs, tgt, sinceUnix, maxKeep, pageLimit)
+			results[i] = targetRes{rows: rows, trunc: trunc, partial: partial, code: code}
 		}(i, tgt)
 	}
 	wg.Wait()
 
+	var partialErr error
 	for _, r := range results {
-		if r.code != "" {
+		if r.code != "" && !r.partial {
 			return nil, false, errors.New(r.code)
+		}
+		if r.code != "" && r.partial && partialErr == nil {
+			partialErr = errors.New(r.code)
 		}
 	}
 
@@ -322,7 +328,7 @@ func collectSolanaSignatures(ctx context.Context, rpcs []string, asset, addr str
 			truncated = true
 		}
 	}
-	return merged, truncated, nil
+	return merged, truncated, partialErr
 }
 
 func fetchSolanaTxDetails(ctx context.Context, cache *Cache, rpcs []string, sigs []solSigRow, heads payHeads) ([]*solTxResult, error) {
@@ -1004,13 +1010,13 @@ func fetchSolanaHistory(ctx context.Context, cache *Cache, rpcs []string, asset,
 	ctx, cancel := context.WithTimeout(ctx, payTronHistoryTimeout)
 	defer cancel()
 
-	sigs, trunc, err := collectSolanaSignatures(ctx, rpcs, asset, addr, since.Unix(), paySolHistoryMaxTxs, paySolSigPageSize)
+	sigs, trunc, sigErr := collectSolanaSignatures(ctx, rpcs, asset, addr, since.Unix(), paySolHistoryMaxTxs, paySolSigPageSize)
 	scope.Truncated = trunc
 	scope.Transactions = len(sigs)
-	if err != nil {
-		return nil, scope, err
-	}
 	if len(sigs) == 0 {
+		if sigErr != nil {
+			return nil, scope, sigErr
+		}
 		return []payTx{}, scope, nil
 	}
 
@@ -1024,5 +1030,8 @@ func fetchSolanaHistory(ctx context.Context, cache *Cache, rpcs []string, asset,
 		raw = append(raw, parseSolTxTransfers(sigs[i].Signature, tx, asset, addr)...)
 	}
 	txs, metaErr := finalizeSolanaPayTxsWithErr(ctx, cache, rpcs, raw, asset)
+	if sigErr != nil {
+		return txs, scope, sigErr
+	}
 	return txs, scope, metaErr
 }

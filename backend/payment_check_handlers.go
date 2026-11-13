@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"slices"
 	"strings"
@@ -13,14 +14,18 @@ import (
 )
 
 const (
-	payHeadsCacheTTL    = 4 * time.Second
-	payRecentCacheTTL   = 4 * time.Second
-	payHistoryRetainTTL = 15 * time.Minute
-	payLiveTotalTimeout = 15 * time.Second
-	payAlertWindow      = 24 * time.Hour
+	payHeadsCacheTTL              = 4 * time.Second
+	payRecentCacheTTL             = 4 * time.Second
+	payHistoryRetainTTL           = 15 * time.Minute
+	payHistoryMinStaleRetryWindow = 15 * time.Second
+	payLiveTotalTimeout           = 15 * time.Second
+	payAlertWindow                = 24 * time.Hour
 )
 
-var payHistoryCacheTTL = 60 * time.Second
+var (
+	payHistoryCacheTTL     = 60 * time.Second
+	payHistoryBgRefreshTTL = 5 * time.Minute
+)
 
 var payLagSamplers = map[string]*lagSampler{
 	"eth":  {},
@@ -67,14 +72,38 @@ type payAlert struct {
 }
 
 type cachedPayHistory struct {
-	txs        []payTx
-	scope      payHistoryScope
-	since      string
-	freshUntil time.Time
+	txs          []payTx
+	scope        payHistoryScope
+	since        string
+	freshUntil   time.Time
+	bgFreshUntil time.Time
+	retryAfter   time.Time
+	invalidated  bool
 }
 
-func (e *cachedPayHistory) isStale(now time.Time) bool {
-	return e != nil && !e.freshUntil.IsZero() && !now.Before(e.freshUntil)
+func (e *cachedPayHistory) isStaleForHistory(now time.Time) bool {
+	return e != nil && (e.invalidated || (!e.freshUntil.IsZero() && !now.Before(e.freshUntil)))
+}
+
+func (e *cachedPayHistory) isStaleForLiveBg(now time.Time) bool {
+	return e != nil && !e.bgFreshUntil.IsZero() && !now.Before(e.bgFreshUntil)
+}
+
+func runSafePayBgRefresh(wg *sync.WaitGroup, network, asset string, fn func()) {
+	if wg != nil {
+		wg.Add(1)
+	}
+	go func() {
+		if wg != nil {
+			defer wg.Done()
+		}
+		defer func() {
+			if r := recover(); r != nil {
+				slog.Error("payment check background history refresh panic", "network", network, "asset", asset, "panic", r)
+			}
+		}()
+		fn()
+	}()
 }
 
 // rpcsFor returns the configured RPC endpoint list for network from l2Chains
@@ -346,10 +375,11 @@ func (h *APIHandler) PaymentCheckLive(w http.ResponseWriter, r *http.Request) {
 		recentTxs     []payTx
 		recentErr     error
 		histTxs       []payTx
+		histEntry     *cachedPayHistory
 		histCutoff    string
 		histTruncated bool
 		hasHistCache  bool
-		histStale     bool
+		histBgStale   bool
 		freezeStates  []issuerFreezeState
 		freezeErrCode string
 		ownOFACHit    bool
@@ -404,10 +434,11 @@ func (h *APIHandler) PaymentCheckLive(w http.ResponseWriter, r *http.Request) {
 		if h.cache != nil {
 			if cached, ok := h.cache.Get(histKey); ok {
 				if entry, ok := cached.(*cachedPayHistory); ok {
+					histEntry = entry
 					histTxs = clonePayTxs(entry.txs)
 					histCutoff, histTruncated = effectiveHistoryCutoff(entry)
 					hasHistCache = true
-					histStale = entry.isStale(now)
+					histBgStale = entry.isStaleForLiveBg(now)
 				}
 			}
 		}
@@ -453,35 +484,60 @@ func (h *APIHandler) PaymentCheckLive(w http.ResponseWriter, r *http.Request) {
 	_ = g.Wait()
 
 	staleHist := false
+	var missingExpectedHashes []string
 	if hasHistCache && h.cache != nil && (len(unsettledTxs) > 0 || len(recentTxs) > 0) {
 		histHashes := make(map[string]struct{}, len(histTxs))
 		for i := range histTxs {
 			histHashes[strings.ToLower(histTxs[i].TxHash)] = struct{}{}
 		}
+		seenMissing := make(map[string]bool)
 		for _, list := range [][]payTx{unsettledTxs, recentTxs} {
 			for i := range list {
 				if isTxExpectedInHistory(list[i], histCutoff, histTruncated, now) {
-					if _, exists := histHashes[strings.ToLower(list[i].TxHash)]; !exists {
+					lh := strings.ToLower(list[i].TxHash)
+					if _, exists := histHashes[lh]; !exists {
 						staleHist = true
-						break
+						if !seenMissing[lh] {
+							seenMissing[lh] = true
+							missingExpectedHashes = append(missingExpectedHashes, lh)
+						}
 					}
 				}
 			}
-			if staleHist {
-				break
-			}
-		}
-		if staleHist {
-			h.cache.Delete(histKey)
 		}
 	}
-	if hasHistCache && histStale && !staleHist && h.cache != nil {
+	if hasHistCache && h.cache != nil && (staleHist || histBgStale) {
 		freshTTL := payHistoryCacheTTL
-		go func() {
-			rCtx, rCancel := context.WithTimeout(context.Background(), payTronHistoryTimeout)
-			defer rCancel()
-			_, _ = h.loadAndCachePayHistory(rCtx, histKey, asset, network, addr, bsURL, rpcs, heads, time.Now().UTC(), freshTTL)
-		}()
+		bgTTL := payHistoryBgRefreshTTL
+		retainTTL := max(bgTTL, payHistoryRetainTTL)
+		shouldSpawnBg := histBgStale
+		if staleHist && histEntry != nil {
+			canRetryInvalidated := !histEntry.invalidated || histEntry.retryAfter.IsZero() || !now.Before(histEntry.retryAfter)
+			if !histEntry.invalidated {
+				// Retain existing history rows so 24h alerts never vanish while the
+				// history indexer catches up, while marking the entry invalidated so
+				// explicit /history calls refetch immediately.
+				invCopy := *histEntry
+				invCopy.invalidated = true
+				invCopy.retryAfter = now.Add(min(freshTTL, payHistoryMinStaleRetryWindow))
+				h.cache.SetWithTTL(histKey, &invCopy, retainTTL)
+			}
+			if canRetryInvalidated {
+				shouldSpawnBg = true
+			}
+		}
+		if shouldSpawnBg {
+			var solHeads payHeads
+			if network == "sol" {
+				solHeads = heads
+			}
+			expected := slices.Clone(missingExpectedHashes)
+			runSafePayBgRefresh(&h.payBgWG, network, asset, func() {
+				rCtx, rCancel := context.WithTimeout(context.Background(), payTronHistoryTimeout)
+				defer rCancel()
+				_, _ = h.loadAndCachePayHistory(rCtx, histKey, asset, network, addr, bsURL, rpcs, solHeads, time.Now().UTC(), freshTTL, bgTTL, expected)
+			})
+		}
 	}
 
 	candidates := mergeTxs(unsettledTxs, recentTxs, histTxs)
@@ -559,12 +615,16 @@ func (h *APIHandler) PaymentCheckLive(w http.ResponseWriter, r *http.Request) {
 				},
 			}
 		case slices.Contains(tx.Flags, "sent_to_lookalike"):
+			msg := fmt.Sprintf("Outgoing transfer (%s %s) was sent to a lookalike address (%s) matching an earlier counterparty.", tx.Amount, tx.Symbol, tx.Counterparty)
+			if tx.Failed {
+				msg = fmt.Sprintf("Failed outgoing transfer (%s %s) targeted a lookalike address (%s) matching an earlier counterparty — do not retry to this address.", tx.Amount, tx.Symbol, tx.Counterparty)
+			}
 			cand = txAlertCand{
 				prio: 2,
 				alert: payAlert{
 					Severity: "critical",
 					Code:     "sent_to_lookalike",
-					Message:  fmt.Sprintf("Outgoing transfer (%s %s) was sent to a lookalike address (%s) matching an earlier counterparty.", tx.Amount, tx.Symbol, tx.Counterparty),
+					Message:  msg,
 					TxHash:   tx.TxHash,
 				},
 			}
@@ -701,7 +761,7 @@ func (h *APIHandler) PaymentCheckLive(w http.ResponseWriter, r *http.Request) {
 		Balance:      balanceRows,
 		BalanceError: balErrStr,
 		Latest:       latest,
-		HistoryWarm:  hasHistCache && !staleHist && !histStale,
+		HistoryWarm:  hasHistCache && !staleHist,
 		Alerts:       alerts,
 		Sources:      sources,
 	})
@@ -711,22 +771,23 @@ func (h *APIHandler) loadAndCachePayHistory(
 	ctx context.Context,
 	histKey, asset, network, addr, bsURL string,
 	rpcs []string,
-	heads payHeads,
+	solHeads payHeads,
 	now time.Time,
-	freshTTL time.Duration,
+	freshTTL, bgRefreshTTL time.Duration,
+	expectedHashes []string,
 ) (*cachedPayHistory, error) {
-	if h.cache != nil {
+	if len(expectedHashes) == 0 && h.cache != nil {
 		if cached, ok := h.cache.Get(histKey); ok {
-			if entry, ok := cached.(*cachedPayHistory); ok && !entry.isStale(now) {
+			if entry, ok := cached.(*cachedPayHistory); ok && !entry.isStaleForHistory(now) {
 				return entry, nil
 			}
 		}
 	}
 	since := now.Add(-payHistoryWindow).Truncate(time.Second)
 	v, err, _ := h.sf.Do(histKey, func() (any, error) {
-		if h.cache != nil {
+		if len(expectedHashes) == 0 && h.cache != nil {
 			if cached, ok := h.cache.Get(histKey); ok {
-				if entry, ok := cached.(*cachedPayHistory); ok && !entry.isStale(now) {
+				if entry, ok := cached.(*cachedPayHistory); ok && !entry.isStaleForHistory(now) {
 					return entry, nil
 				}
 			}
@@ -740,7 +801,7 @@ func (h *APIHandler) loadAndCachePayHistory(
 		case "btc":
 			rawTxs, scope, err = fetchBTCHistory(ctx, addr, since)
 		case "sol":
-			rawTxs, scope, err = fetchSolanaHistory(ctx, h.cache, rpcs, asset, addr, since, heads)
+			rawTxs, scope, err = fetchSolanaHistory(ctx, h.cache, rpcs, asset, addr, since, solHeads)
 		case "tron":
 			rawTxs, scope, err = fetchTronHistory(ctx, asset, addr, since)
 		default:
@@ -753,15 +814,32 @@ func (h *APIHandler) loadAndCachePayHistory(
 				since: since.Format(time.RFC3339),
 			}, err
 		}
+		stillMissingExpected := false
+		if len(expectedHashes) > 0 {
+			gotSet := make(map[string]struct{}, len(rawTxs))
+			for i := range rawTxs {
+				gotSet[strings.ToLower(rawTxs[i].TxHash)] = struct{}{}
+			}
+			for _, exp := range expectedHashes {
+				if _, ok := gotSet[exp]; !ok {
+					stillMissingExpected = true
+					break
+				}
+			}
+		}
 		refreshedAt := time.Now().UTC()
+		retryWindow := min(freshTTL, payHistoryMinStaleRetryWindow)
 		entry := &cachedPayHistory{
-			txs:        clonePayTxs(rawTxs),
-			scope:      scope,
-			since:      since.Format(time.RFC3339),
-			freshUntil: refreshedAt.Add(freshTTL),
+			txs:          clonePayTxs(rawTxs),
+			scope:        scope,
+			since:        since.Format(time.RFC3339),
+			freshUntil:   refreshedAt.Add(freshTTL),
+			bgFreshUntil: refreshedAt.Add(bgRefreshTTL),
+			retryAfter:   refreshedAt.Add(retryWindow),
+			invalidated:  stillMissingExpected,
 		}
 		if h.cache != nil {
-			retainTTL := max(freshTTL, payHistoryRetainTTL)
+			retainTTL := max(bgRefreshTTL, payHistoryRetainTTL)
 			h.cache.SetWithTTL(histKey, entry, retainTTL)
 		}
 		return entry, nil
@@ -789,6 +867,7 @@ func (h *APIHandler) PaymentCheckHistory(w http.ResponseWriter, r *http.Request)
 	store := h.payRiskStore()
 	histKey := "pay:hist:" + network + ":" + asset + ":" + addr
 	freshTTL := payHistoryCacheTTL
+	bgRefreshTTL := payHistoryBgRefreshTTL
 
 	var (
 		histEntry *cachedPayHistory
@@ -797,20 +876,20 @@ func (h *APIHandler) PaymentCheckHistory(w http.ResponseWriter, r *http.Request)
 		headsErr  error
 	)
 
-	fetchHist := func() {
-		histEntry, histErr = h.loadAndCachePayHistory(bgCtx, histKey, asset, network, addr, bsURL, rpcs, heads, now, freshTTL)
+	fetchHist := func(solHeads payHeads) {
+		histEntry, histErr = h.loadAndCachePayHistory(bgCtx, histKey, asset, network, addr, bsURL, rpcs, solHeads, now, freshTTL, bgRefreshTTL, nil)
 	}
 
 	if network == "sol" {
 		// Solana fetches heads first so finalized slot cache TTL (S1) applies to getTransaction calls.
 		heads, headsErr = h.getPayHeads(bgCtx, network)
-		fetchHist()
+		fetchHist(heads)
 	} else {
 		var wg sync.WaitGroup
 		wg.Add(2)
 		go func() {
 			defer wg.Done()
-			fetchHist()
+			fetchHist(payHeads{})
 		}()
 		go func() {
 			defer wg.Done()

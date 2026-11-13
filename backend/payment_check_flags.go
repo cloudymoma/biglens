@@ -9,6 +9,8 @@ import (
 	"strings"
 	"time"
 	"unicode"
+
+	"golang.org/x/text/unicode/norm"
 )
 
 type trustLevel int
@@ -52,25 +54,6 @@ var mimicHomoglyphs = map[rune]rune{
 	'Ρ': 'P', 'Τ': 'T', 'Υ': 'Y', 'Χ': 'X',
 	// Lisu lookalikes (seen in on-chain counterfeit USDC/USDT symbols)
 	'ꓚ': 'C', 'ꓓ': 'D', 'ꓰ': 'E', 'ꓧ': 'H', 'ꓢ': 'S', 'ꓔ': 'T', 'ꓴ': 'U',
-	// Letterlike BMP double-struck / script exceptions outside U+1D400..U+1D7FF
-	'ℂ': 'C', 'ℍ': 'H', 'ℕ': 'N', 'ℙ': 'P', 'ℚ': 'Q', 'ℝ': 'R', 'ℤ': 'Z',
-	'ℬ': 'B', 'ℰ': 'E', 'ℱ': 'F', 'ℋ': 'H', 'ℐ': 'I', 'ℒ': 'L', 'ℳ': 'M', 'ℛ': 'R',
-	// Superscript / subscript zero
-	'⁰': '0', '₀': '0',
-}
-
-func foldMathAlnum(r rune) rune {
-	if r >= 0x1D400 && r < 0x1D6A4 {
-		off := (r - 0x1D400) % 52
-		if off < 26 {
-			return 'A' + off
-		}
-		return 'A' + (off - 26)
-	}
-	if r >= 0x1D7CE && r < 0x1D800 {
-		return '0' + (r-0x1D7CE)%10
-	}
-	return r
 }
 
 // sanitizeTokenSymbol strips control and BiDi/formatting runes from untrusted
@@ -94,16 +77,15 @@ func sanitizeTokenSymbol(s string) string {
 
 // normalizeMimicSymbol normalizes an upstream token symbol to detect
 // counterfeit tokens mimicking USDT / USDC (spec §5.4, review-2 #6).
+// NFKD compatibility decomposition folds Mathematical Alphanumeric Symbols
+// (including BMP Letterlike Fraktur/Double-Struck exceptions like ℭ and ℂ),
+// circled/parenthesized letters, fullwidth ASCII, superscripts, and accents.
 func normalizeMimicSymbol(s string) string {
 	var b strings.Builder
-	for _, r := range s {
+	for _, r := range norm.NFKD.String(s) {
 		if unicode.IsSpace(r) || unicode.Is(unicode.Cf, r) || unicode.Is(unicode.Mn, r) || unicode.Is(unicode.Me, r) {
 			continue
 		}
-		if r >= 0xFF01 && r <= 0xFF5E {
-			r -= 0xFEE0 // fullwidth ASCII to standard ASCII
-		}
-		r = foldMathAlnum(r)
 		if mapped, ok := mimicHomoglyphs[r]; ok {
 			r = mapped
 		}

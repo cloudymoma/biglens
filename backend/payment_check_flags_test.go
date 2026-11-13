@@ -1208,12 +1208,15 @@ func TestFlagSameBlockBackrunPoisoningAndTronMillisecondOrder(t *testing.T) {
 
 func TestNormalizeMimicSymbolMathAlphanumericAndSolanaCounterfeitQuoting(t *testing.T) {
 	for raw, want := range map[string]string{
-		"𝐔𝐒𝐃𝐓":      "USDT",
-		"𝚄𝚂𝙳𝙲":      "USDC",
-		"𝕌𝕊𝔻ℂ":      "USDC",
-		"𝗨𝗦𝗗𝗧":      "USDT",
+		"𝐔𝐒𝐃𝐓":       "USDT",
+		"𝚄𝚂𝙳𝙲":       "USDC",
+		"𝕌𝕊𝔻ℂ":       "USDC",
+		"𝔘𝔖𝔇ℭ":       "USDC",
+		"ⓊⓈⒹⓉ":       "USDT",
+		"ⓊⓈⒹⒸ":       "USDC",
+		"𝗨𝗦𝗗𝗧":       "USDT",
 		"U\u0301SDT": "USDT",
-		"𝐔𝐒𝐃𝐓𝟎":     "USDT",
+		"𝐔𝐒𝐃𝐓𝟎":      "USDT",
 	} {
 		if got := normalizeMimicSymbol(raw); got != want {
 			t.Errorf("normalizeMimicSymbol(%q) = %q, want %q", raw, got, want)

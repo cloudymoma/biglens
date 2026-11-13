@@ -426,7 +426,7 @@ export const FLAG_META: Record<string, FlagMeta> = {
     label: 'sent to lookalike',
     severity: 'critical',
     description:
-      'Real outgoing transfer to an address sharing the first 4 and last 4 characters with an earlier counterparty (possible address-poisoning victim transfer).',
+      'Outgoing transfer (or failed/reverted attempt) of the official asset to an address sharing the first 4 and last 4 characters with an earlier counterparty.',
   },
   counterparty_listed: {
     id: 'counterparty_listed',

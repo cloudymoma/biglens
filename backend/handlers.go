@@ -15,15 +15,16 @@ import (
 )
 
 type APIHandler struct {
-	bq     *BQClient
-	cache  *Cache
-	bundle *OKFBundle
-	res    ResourceAPI
-	risk   *addressRiskService
-	prices *cryptoPriceSyncer
-	btc    *bitcoinService
-	stable *stablecoinService
-	sf     singleflight.Group
+	bq      *BQClient
+	cache   *Cache
+	bundle  *OKFBundle
+	res     ResourceAPI
+	risk    *addressRiskService
+	prices  *cryptoPriceSyncer
+	btc     *bitcoinService
+	stable  *stablecoinService
+	sf      singleflight.Group
+	payBgWG sync.WaitGroup
 }
 
 func NewAPIHandler(bq *BQClient) *APIHandler {

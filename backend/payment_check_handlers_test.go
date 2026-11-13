@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -31,10 +32,12 @@ func newTestPaymentAPIHandler(t *testing.T, rpcs map[string][]string, blockscout
 	svc := newAddressRiskService(store, rpcs["eth"])
 	svc.chainRPCs = rpcs
 	svc.blockscoutURLs = blockscouts
-	return &APIHandler{
+	h := &APIHandler{
 		cache: NewCache(10 * time.Minute),
 		risk:  svc,
 	}
+	t.Cleanup(h.payBgWG.Wait)
+	return h
 }
 
 func TestPaymentCheckValidation(t *testing.T) {
@@ -416,11 +419,11 @@ func TestPaymentCheckLiveSeesNewTronIncomingDespiteHistoryCache(t *testing.T) {
 				w.WriteHeader(http.StatusNotFound)
 			}
 		}))
-		defer tronSrv.Close()
+		t.Cleanup(tronSrv.Close)
 
 		origTronURL := tronGridBaseURL
 		tronGridBaseURL = tronSrv.URL
-		defer func() { tronGridBaseURL = origTronURL }()
+		t.Cleanup(func() { tronGridBaseURL = origTronURL })
 
 		h := newTestPaymentAPIHandler(t, nil, nil)
 
@@ -1162,10 +1165,10 @@ func TestHandlePaymentCheckLiveAndHistoryBTCAndSolana(t *testing.T) {
 	nowSec := time.Now().Unix()
 
 	origMempool, origDefault := mempoolBaseURL, defaultMempoolURLForFailover
-	defer func() {
+	t.Cleanup(func() {
 		mempoolBaseURL = origMempool
 		defaultMempoolURLForFailover = origDefault
-	}()
+	})
 
 	// Mock Esplora server as BOTH mempoolBaseURL and defaultMempoolURLForFailover so default failover host list is active!
 	btcSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -1194,7 +1197,7 @@ func TestHandlePaymentCheckLiveAndHistoryBTCAndSolana(t *testing.T) {
 			w.Write([]byte(`[]`))
 		}
 	}))
-	defer btcSrv.Close()
+	t.Cleanup(btcSrv.Close)
 	mempoolBaseURL = btcSrv.URL
 	defaultMempoolURLForFailover = btcSrv.URL
 
@@ -1613,15 +1616,16 @@ func TestPaymentCheckLiveTruncatedHistoryDoesNotEvictCache(t *testing.T) {
 
 	q := "asset=USDT&network=eth&address=" + handlerTestEVMAddr
 	_ = payLive(t, h, q)
-	if _, ok := h.cache.Get(histKey); !ok {
-		t.Fatalf("expected truncated pay:hist cache to NOT be evicted by unsettled tx older than 1000th row")
+	if cached, ok := h.cache.Get(histKey); !ok || cached.(*cachedPayHistory).invalidated {
+		t.Fatalf("expected truncated pay:hist cache to NOT be invalidated by unsettled tx older than 1000th row")
 	}
 
-	// Brand-new tx newer than oldest truncated row MUST still evict pay:hist.
+	// Brand-new tx newer than oldest truncated row MUST invalidate pay:hist while keeping retained rows.
 	includeBrandNew.Store(true)
 	_ = payLive(t, h, q)
-	if _, ok := h.cache.Get(histKey); ok {
-		t.Fatalf("expected truncated pay:hist cache to be evicted when a brand-new tx arrives after truncation cutoff")
+	h.payBgWG.Wait()
+	if cached, ok := h.cache.Get(histKey); !ok || !cached.(*cachedPayHistory).invalidated {
+		t.Fatalf("expected truncated pay:hist cache to be marked invalidated when a brand-new tx arrives after truncation cutoff")
 	}
 }
 
@@ -1703,8 +1707,13 @@ func TestPaymentCheckLiveKeepsAlertsAndLatestPast60sHistoryTTL(t *testing.T) {
 	defer bsSrv.Close()
 
 	origFresh := payHistoryCacheTTL
-	payHistoryCacheTTL = 50 * time.Millisecond
-	defer func() { payHistoryCacheTTL = origFresh }()
+	origBg := payHistoryBgRefreshTTL
+	payHistoryCacheTTL = 25 * time.Millisecond
+	payHistoryBgRefreshTTL = 80 * time.Millisecond
+	defer func() {
+		payHistoryCacheTTL = origFresh
+		payHistoryBgRefreshTTL = origBg
+	}()
 
 	h := newTestPaymentAPIHandler(t, map[string][]string{"eth": {rpcSrv.URL}}, map[string]string{"eth": bsSrv.URL})
 	q := "asset=USDT&network=eth&address=" + handlerTestEVMAddr
@@ -1715,14 +1724,20 @@ func TestPaymentCheckLiveKeepsAlertsAndLatestPast60sHistoryTTL(t *testing.T) {
 		t.Fatalf("initial /history code=%d bsTokCalls=%d", recH.Code, bsTokCalls.Load())
 	}
 
-	time.Sleep(65 * time.Millisecond)
+	// Past explicit /history TTL (25ms), before idle /live bg refresh TTL (80ms):
+	// /live must keep serving Latest + 24h alerts WITHOUT triggering 60s steady-state bg refetches.
+	time.Sleep(40 * time.Millisecond)
 	serveSecondFake.Store(true)
 
-	// Poll /live after freshness window expired: must NOT drop settled Latest or 24h counterfeit alert,
-	// and must trigger background refresh of pay:hist.
 	liveAfter60s := payLive(t, h, q)
 	if liveAfter60s.Latest == nil || liveAfter60s.Latest.TxHash != "0xsettled_real" {
 		t.Fatalf("after 60s TTL, live.Latest = %+v, want 0xsettled_real (must not vanish)", liveAfter60s.Latest)
+	}
+	if !liveAfter60s.HistoryWarm {
+		t.Fatalf("expected HistoryWarm=true while retained entry is within idle bg refresh window")
+	}
+	if bsTokCalls.Load() != 1 {
+		t.Fatalf("expected no idle /live bg refetch before payHistoryBgRefreshTTL, got bsTokCalls=%d", bsTokCalls.Load())
 	}
 	hasFake1 := false
 	for _, a := range liveAfter60s.Alerts {
@@ -1734,10 +1749,10 @@ func TestPaymentCheckLiveKeepsAlertsAndLatestPast60sHistoryTTL(t *testing.T) {
 		t.Fatalf("after 60s TTL, live.Alerts = %+v, want counterfeit_received for 0xfake_usdt_1 preserved", liveAfter60s.Alerts)
 	}
 
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) && bsTokCalls.Load() < 2 {
-		time.Sleep(5 * time.Millisecond)
-	}
+	// Once idle /live bg refresh window (80ms) elapses, /live triggers a background refresh.
+	time.Sleep(55 * time.Millisecond)
+	_ = payLive(t, h, q)
+	h.payBgWG.Wait()
 
 	if bsTokCalls.Load() < 2 {
 		t.Fatalf("expected background history refresh on stale pay:hist, got bsTokCalls=%d", bsTokCalls.Load())
@@ -1751,5 +1766,185 @@ func TestPaymentCheckLiveKeepsAlertsAndLatestPast60sHistoryTTL(t *testing.T) {
 	}
 	if !hasFake2 {
 		t.Fatalf("after background refresh, live.Alerts = %+v, want 0xfake_usdt_2 included", liveRefreshed.Alerts)
+	}
+}
+
+func TestPaymentCheckLiveRetainsAlertsWhenNewPaymentArrivesBeforeIndexerCatchesUp(t *testing.T) {
+	nowSec := time.Now().UTC().Unix()
+	var (
+		serveUnsettledNew atomic.Bool
+		indexerCaughtUp   atomic.Bool
+	)
+
+	rpcSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Method string `json:"method"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		switch req.Method {
+		case "eth_getBlockByNumber":
+			fmt.Fprintf(w, `{"jsonrpc":"2.0","id":1,"result":{"number":"0xc8","timestamp":"0x%x"}}`, nowSec)
+		case "eth_call":
+			fmt.Fprint(w, `{"jsonrpc":"2.0","id":1,"result":"0x0000000000000000000000000000000000000000000000000000000000000000"}`)
+		case "eth_getCode":
+			fmt.Fprint(w, `{"jsonrpc":"2.0","id":1,"result":"0x"}`)
+		case "eth_getLogs":
+			if serveUnsettledNew.Load() {
+				fmt.Fprintf(w, `{"jsonrpc":"2.0","id":1,"result":[{
+					"address":"0xdac17f958d2ee523a2206206994597c13d831ec7",
+					"topics":[%q,%q,%q],
+					"data":"0x0000000000000000000000000000000000000000000000000000000005f5e100",
+					"blockNumber":"0xc7",
+					"blockTimestamp":"0x%x",
+					"transactionHash":"0xnew_payment"
+				}]}`, erc20TransferTopic, "0x"+pad32EVMAddr(handlerTestEVMPayer), "0x"+pad32EVMAddr(handlerTestEVMAddr), nowSec-5)
+				return
+			}
+			fmt.Fprint(w, `{"jsonrpc":"2.0","id":1,"result":[]}`)
+		}
+	}))
+	defer rpcSrv.Close()
+
+	bsSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("action") == "tokentx" {
+			extra := ""
+			if indexerCaughtUp.Load() {
+				extra = fmt.Sprintf(`,{
+					"hash":"0xnew_payment",
+					"from":%q,
+					"to":%q,
+					"value":"100000000",
+					"timeStamp":"%d",
+					"contractAddress":"0xdac17f958d2ee523a2206206994597c13d831ec7",
+					"blockNumber":"199",
+					"tokenSymbol":"USDT",
+					"tokenDecimal":"6"
+				}`, handlerTestEVMPayer, handlerTestEVMAddr, nowSec-5)
+			}
+			fmt.Fprintf(w, `{"status":"1","message":"OK","result":[{
+				"hash":"0xfake_alert",
+				"from":%q,
+				"to":%q,
+				"value":"500000000",
+				"timeStamp":"%d",
+				"contractAddress":"0xfeedfacefeedfacefeedfacefeedfacefeedface",
+				"blockNumber":"21",
+				"tokenSymbol":"USDT",
+				"tokenDecimal":"6"
+			}%s]}`, handlerTestEVMPayer, handlerTestEVMAddr, nowSec-3600, extra)
+			return
+		}
+		fmt.Fprint(w, `{"status":"1","message":"OK","result":[]}`)
+	}))
+	defer bsSrv.Close()
+
+	h := newTestPaymentAPIHandler(t, map[string][]string{"eth": {rpcSrv.URL}}, map[string]string{"eth": bsSrv.URL})
+	q := "asset=USDT&network=eth&address=" + handlerTestEVMAddr
+
+	// 1. Warm pay:hist with 0xfake_alert.
+	recH1 := httptest.NewRecorder()
+	h.PaymentCheckHistory(recH1, httptest.NewRequest(http.MethodGet, "/api/opendata/crypto/payment-check/history?"+q, nil))
+
+	// 2. New payment arrives in eth_getLogs while Blockscout still lags behind.
+	serveUnsettledNew.Store(true)
+	poll1 := payLive(t, h, q)
+	poll2 := payLive(t, h, q)
+	for idx, resp := range []payLiveResponse{poll1, poll2} {
+		if resp.Latest == nil || resp.Latest.TxHash != "0xnew_payment" {
+			t.Fatalf("poll %d Latest = %+v, want 0xnew_payment", idx+1, resp.Latest)
+		}
+		sawFakeAlert := false
+		for _, a := range resp.Alerts {
+			if a.Code == "counterfeit_received" && a.TxHash == "0xfake_alert" {
+				sawFakeAlert = true
+			}
+		}
+		if !sawFakeAlert {
+			t.Fatalf("poll %d dropped 24h counterfeit alert when new payment arrived: Alerts=%+v", idx+1, resp.Alerts)
+		}
+	}
+
+	// 3. Once Blockscout catches up, explicit /history must NOT serve stale invalidated entry.
+	indexerCaughtUp.Store(true)
+	recH2 := httptest.NewRecorder()
+	h.PaymentCheckHistory(recH2, httptest.NewRequest(http.MethodGet, "/api/opendata/crypto/payment-check/history?"+q, nil))
+	var h2 payHistoryResponse
+	_ = json.Unmarshal(recH2.Body.Bytes(), &h2)
+	if len(h2.Txs) != 2 {
+		t.Fatalf("refreshed history len = %d (%+v), want 2 (0xnew_payment + 0xfake_alert)", len(h2.Txs), h2.Txs)
+	}
+}
+
+func TestPaymentCheckLiveFailedOutgoingLookalikeAlertWording(t *testing.T) {
+	nowSec := time.Now().UTC().Unix()
+	rpcSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Method string `json:"method"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		switch req.Method {
+		case "eth_getBlockByNumber":
+			fmt.Fprintf(w, `{"jsonrpc":"2.0","id":1,"result":{"number":"0xc8","timestamp":"0x%x"}}`, nowSec)
+		case "eth_call":
+			fmt.Fprint(w, `{"jsonrpc":"2.0","id":1,"result":"0x0000000000000000000000000000000000000000000000000000000000000000"}`)
+		case "eth_getCode":
+			fmt.Fprint(w, `{"jsonrpc":"2.0","id":1,"result":"0x"}`)
+		case "eth_getLogs":
+			fmt.Fprint(w, `{"jsonrpc":"2.0","id":1,"result":[]}`)
+		}
+	}))
+	defer rpcSrv.Close()
+
+	h := newTestPaymentAPIHandler(t, map[string][]string{"eth": {rpcSrv.URL}}, nil)
+	histKey := "pay:hist:eth:USDT:" + handlerTestEVMAddr
+	h.cache.SetWithTTL(histKey, &cachedPayHistory{
+		txs: []payTx{
+			{
+				TxHash:       "0xfailed_to_mimic",
+				Direction:    "out",
+				Timestamp:    time.Unix(nowSec-60, 0).UTC().Format(time.RFC3339),
+				Amount:       "100",
+				Symbol:       "USDT",
+				TokenTier:    tierNative,
+				Counterparty: handlerTestEVMMimic,
+				Block:        190,
+				Failed:       true,
+			},
+			{
+				TxHash:       "0xearlier_real",
+				Direction:    "in",
+				Timestamp:    time.Unix(nowSec-600, 0).UTC().Format(time.RFC3339),
+				Amount:       "500",
+				Symbol:       "USDT",
+				TokenTier:    tierNative,
+				Counterparty: handlerTestEVMPayer,
+				Block:        150,
+			},
+		},
+		since: time.Unix(nowSec, 0).UTC().Add(-payHistoryWindow).Format(time.RFC3339),
+	}, payHistoryRetainTTL)
+
+	resp := payLive(t, h, "asset=USDT&network=eth&address="+handlerTestEVMAddr)
+	var gotMsg string
+	for _, a := range resp.Alerts {
+		if a.Code == "sent_to_lookalike" {
+			gotMsg = a.Message
+		}
+	}
+	if gotMsg == "" || strings.Contains(gotMsg, "was sent") || !strings.Contains(strings.ToLower(gotMsg), "failed") {
+		t.Fatalf("failed outgoing sent_to_lookalike alert message = %q, want failed/attempted wording (never 'was sent')", gotMsg)
+	}
+}
+
+func TestRunSafePayBgRefreshRecoversPanic(t *testing.T) {
+	var wg sync.WaitGroup
+	var ran atomic.Bool
+	runSafePayBgRefresh(&wg, "eth", "USDT", func() {
+		ran.Store(true)
+		panic("simulated history parser panic")
+	})
+	wg.Wait()
+	if !ran.Load() {
+		t.Fatal("expected background function to run")
 	}
 }

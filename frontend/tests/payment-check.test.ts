@@ -195,4 +195,9 @@ test('PaymentLatestCard guards empty tx.counterparty, truncation copy is network
     !histSrc.includes(':${idx}`'),
     'PaymentHistory rowKey must not append filtered array index :idx',
   );
+  assert.match(
+    payCheck.FLAG_META.sent_to_lookalike.description,
+    /reverted|failed|attempt/i,
+    'sent_to_lookalike flag description should cover failed/reverted outgoing attempts as well as succeeded transfers',
+  );
 });
