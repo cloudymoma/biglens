@@ -2326,3 +2326,221 @@ func TestPaymentCheckLiveBgRefreshFailureBackoff(t *testing.T) {
 		t.Fatalf("expected failed idle bg refresh to back off instead of retrying on every poll; bsCalls went %d -> %d", callsAfterFirstBg, bsCalls.Load())
 	}
 }
+
+func TestPaymentCheckLiveSolanaATAOwnerAndDelegate(t *testing.T) {
+	const (
+		solSelf      = "depMwrdSqn5y9fDkdotP4iGxTdxSaEHVE6QjnbcEmjN"
+		solOther     = "9WzDXwBbmkg8ZTbNMqUxvQRAyrZzDsGYdLVL9zYtAWWM"
+		solCloseOnly = "4fYNw3dojWmQ4dXtSGE9epjRGy9pFSx62YypT7avPYvA"
+	)
+	nowSec := time.Now().UTC().Unix()
+	var ataInfoJSON atomic.Value
+
+	solSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Method string `json:"method"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		switch req.Method {
+		case "getSlot":
+			w.Write([]byte(`{"jsonrpc":"2.0","id":1,"result":454805000}`))
+		case "getBlockTime":
+			fmt.Fprintf(w, `{"jsonrpc":"2.0","id":1,"result":%d}`, nowSec)
+		case "getAccountInfo":
+			fmt.Fprintf(w, `{"jsonrpc":"2.0","id":1,"result":{"context":{"slot":454805000},"value":{"owner":"TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA","data":{"program":"spl-token","parsed":{"type":"account","info":%s}}}}}`, ataInfoJSON.Load().(string))
+		case "getMultipleAccounts":
+			w.Write([]byte(`{"jsonrpc":"2.0","id":1,"result":{"context":{"slot":454805000},"value":[{"data":{"parsed":{"info":{"state":"initialized"}}}}]}}`))
+		case "getTokenAccountsByOwner":
+			w.WriteHeader(http.StatusForbidden)
+		case "getSignaturesForAddress":
+			w.Write([]byte(`{"jsonrpc":"2.0","id":1,"result":[]}`))
+		default:
+			w.WriteHeader(http.StatusBadRequest)
+		}
+	}))
+	defer solSrv.Close()
+
+	h := newTestPaymentAPIHandler(t, map[string][]string{"sol": {solSrv.URL}}, nil)
+	q := "asset=USDC&network=sol&address=" + solSelf
+
+	// 1. closeAuthority set to a third party while owner == solSelf and no delegate -> MUST NOT alert!
+	ataInfoJSON.Store(fmt.Sprintf(`{"owner":%q,"closeAuthority":%q,"tokenAmount":{"amount":"25000000","decimals":6}}`, solSelf, solCloseOnly))
+	rClose := payLive(t, h, q)
+	if len(rClose.Alerts) != 0 {
+		t.Fatalf("closeAuthority-only ATA produced Alerts = %+v, want none (closeAuthority can only close empty accounts)", rClose.Alerts)
+	}
+
+	// 2. Delegate set with 0 delegatedAmount -> MUST NOT alert!
+	ataInfoJSON.Store(fmt.Sprintf(`{"owner":%q,"delegate":%q,"delegatedAmount":{"amount":"0","decimals":6},"tokenAmount":{"amount":"25000000","decimals":6}}`, solSelf, solOther))
+	rZeroDel := payLive(t, h, q)
+	if len(rZeroDel.Alerts) != 0 {
+		t.Fatalf("zero-allowance delegate produced Alerts = %+v, want none", rZeroDel.Alerts)
+	}
+
+	// 3. Canonical ATA owner reassigned to solOther -> critical own_address_ata_owner!
+	ataInfoJSON.Store(fmt.Sprintf(`{"owner":%q,"tokenAmount":{"amount":"25000000","decimals":6}}`, solOther))
+	rHijack := payLive(t, h, q)
+	var ownerAlert *payAlert
+	for i := range rHijack.Alerts {
+		if rHijack.Alerts[i].Code == "own_address_ata_owner" {
+			ownerAlert = &rHijack.Alerts[i]
+		}
+	}
+	if ownerAlert == nil || ownerAlert.Severity != "critical" || ownerAlert.Address != solOther {
+		t.Fatalf("ATA owner mismatch Alerts = %+v, want critical own_address_ata_owner with Address=%s", rHijack.Alerts, solOther)
+	}
+
+	// 4. Active positive delegate (50 USDC) to unflagged address -> warning own_address_ata_delegate!
+	ataInfoJSON.Store(fmt.Sprintf(`{"owner":%q,"delegate":%q,"delegatedAmount":{"amount":"50000000","decimals":6},"tokenAmount":{"amount":"25000000","decimals":6}}`, solSelf, solOther))
+	rDelWarn := payLive(t, h, q)
+	var delAlert *payAlert
+	for i := range rDelWarn.Alerts {
+		if rDelWarn.Alerts[i].Code == "own_address_ata_delegate" {
+			delAlert = &rDelWarn.Alerts[i]
+		}
+	}
+	if delAlert == nil || delAlert.Severity != "warning" || delAlert.Address != solOther || !strings.Contains(delAlert.Message, "50 USDC") {
+		t.Fatalf("active delegate Alerts = %+v, want warning own_address_ata_delegate mentioning 50 USDC and Address=%s", rDelWarn.Alerts, solOther)
+	}
+
+	// 5. Same delegate on local OFAC list -> escalates own_address_ata_delegate to critical!
+	if err := h.risk.store.replaceList(context.Background(), "ofac", []listEntry{{Address: solOther, Label: "SDN"}}, "h1", time.Now().UTC()); err != nil {
+		t.Fatalf("replaceList: %v", err)
+	}
+	rDelCrit := payLive(t, h, q)
+	if !hasAlertCodeSev(rDelCrit.Alerts, "own_address_ata_delegate", "critical") {
+		t.Fatalf("OFAC delegate Alerts = %+v, want critical own_address_ata_delegate", rDelCrit.Alerts)
+	}
+}
+
+func TestPaymentCheckLiveTronAccountPermissions(t *testing.T) {
+	const (
+		tronSelf    = handlerTestTronAddr // T9yD14Nj9j7xAB4dbGeiX9h8unkKHxuWwb
+		tronPartner = handlerTestTronPay  // TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t
+		tronPartHex = "41a614f803b6fd780986a42c78ec9c7f77e6ded13c"
+	)
+	nowMs := time.Now().UTC().UnixMilli()
+	var (
+		accountBody     atomic.Value
+		failGetAccount  atomic.Bool
+		getAccountCalls atomic.Int32
+	)
+	accountBody.Store(`{}`)
+
+	tronSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/wallet/getnowblock":
+			fmt.Fprintf(w, `{"block_header":{"raw_data":{"number":1000,"timestamp":%d}}}`, nowMs)
+		case r.URL.Path == "/walletsolidity/getnowblock":
+			fmt.Fprintf(w, `{"block_header":{"raw_data":{"number":980,"timestamp":%d}}}`, nowMs-60000)
+		case r.URL.Path == "/wallet/getaccount":
+			getAccountCalls.Add(1)
+			if failGetAccount.Load() {
+				w.WriteHeader(http.StatusBadGateway)
+				return
+			}
+			w.Write([]byte(accountBody.Load().(string)))
+		case r.URL.Path == "/walletsolidity/getaccount":
+			w.Write([]byte(`{"address":` + fmt.Sprintf("%q", tronSelf) + `,"balance":10000000}`))
+		case r.URL.Path == "/wallet/triggerconstantcontract" || r.URL.Path == "/walletsolidity/triggerconstantcontract":
+			fmt.Fprint(w, `{"result":{"result":true},"constant_result":["0000000000000000000000000000000000000000000000000000000000000000"]}`)
+		case strings.HasSuffix(r.URL.Path, "/transactions/trc20") || strings.HasSuffix(r.URL.Path, "/transactions"):
+			fmt.Fprint(w, `{"data":[],"meta":{}}`)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	t.Cleanup(tronSrv.Close)
+
+	origTronURL := tronGridBaseURL
+	tronGridBaseURL = tronSrv.URL
+	t.Cleanup(func() { tronGridBaseURL = origTronURL })
+
+	h := newTestPaymentAPIHandler(t, nil, nil)
+
+	// 1. Unactivated account `{}` on USDT -> 0 alerts, tron_permission source "ok", cached across polls!
+	qUSDT := "asset=USDT&network=tron&address=" + tronSelf
+	r1 := payLive(t, h, qUSDT)
+	_ = payLive(t, h, qUSDT)
+	if len(r1.Alerts) != 0 {
+		t.Fatalf("unactivated TRON account Alerts = %+v, want none", r1.Alerts)
+	}
+	if src := payLiveSource(t, r1, "tron_permission"); src.Status != "ok" {
+		t.Fatalf("tron_permission source = %+v, want ok", src)
+	}
+	if getAccountCalls.Load() != 1 {
+		t.Errorf("USDT /wallet/getaccount calls across 2 polls = %d, want 1 (cached)", getAccountCalls.Load())
+	}
+
+	// 2. Default single-owner account -> 0 alerts
+	h.cache.Delete("pay:tronperm:" + tronSelf)
+	accountBody.Store(fmt.Sprintf(`{
+		"address":%q,
+		"balance":25000000,
+		"owner_permission":{"permission_name":"owner","threshold":1,"keys":[{"address":%q,"weight":1}]},
+		"active_permission":[{"permission_name":"active","threshold":1,"keys":[{"address":%q,"weight":1}]}]
+	}`, tronSelf, tronSelf, tronSelf))
+	rDefault := payLive(t, h, qUSDT)
+	if len(rDefault.Alerts) != 0 {
+		t.Fatalf("default single-key TRON account Alerts = %+v, want none", rDefault.Alerts)
+	}
+
+	// 3. 2-of-2 multisig lock (self weight 1 < threshold 2) -> critical own_address_tron_permission!
+	h.cache.Delete("pay:tronperm:" + tronSelf)
+	accountBody.Store(fmt.Sprintf(`{
+		"address":%q,
+		"owner_permission":{"permission_name":"owner","threshold":2,"keys":[{"address":%q,"weight":1},{"address":%q,"weight":1}]}
+	}`, tronSelf, tronSelf, tronPartner))
+	rLock := payLive(t, h, qUSDT)
+	var lockAlert *payAlert
+	for i := range rLock.Alerts {
+		if rLock.Alerts[i].Code == "own_address_tron_permission" {
+			lockAlert = &rLock.Alerts[i]
+		}
+	}
+	if lockAlert == nil || lockAlert.Severity != "critical" || lockAlert.Address != tronPartner {
+		t.Fatalf("2-of-2 locked TRON account Alerts = %+v, want critical own_address_tron_permission with Address=%s", rLock.Alerts, tronPartner)
+	}
+
+	// 4. Stealth active_permission hijack (owner is self 1-of-1, active is attacker 1-of-1 where self weight 0 < 1) -> critical!
+	h.cache.Delete("pay:tronperm:" + tronSelf)
+	accountBody.Store(fmt.Sprintf(`{
+		"address":%q,
+		"owner_permission":{"permission_name":"owner","threshold":1,"keys":[{"address":%q,"weight":1}]},
+		"active_permission":[{"permission_name":"active0","threshold":1,"keys":[{"address":%q,"weight":1}]}]
+	}`, tronSelf, tronSelf, tronPartHex))
+	rActiveHijack := payLive(t, h, qUSDT)
+	var activeAlert *payAlert
+	for i := range rActiveHijack.Alerts {
+		if rActiveHijack.Alerts[i].Code == "own_address_tron_permission" {
+			activeAlert = &rActiveHijack.Alerts[i]
+		}
+	}
+	if activeAlert == nil || activeAlert.Severity != "critical" || activeAlert.Address != tronPartner {
+		t.Fatalf("stealth active_permission hijack Alerts = %+v, want critical own_address_tron_permission with normalized base58 Address=%s", rActiveHijack.Alerts, tronPartner)
+	}
+
+	// 5. 1-of-2 multisig on TRX (self weight 1 >= threshold 1 alongside co-signer, reusing TRX /wallet/getaccount with 1 call!) -> warning!
+	h.cache.Delete("pay:tronperm:" + tronSelf)
+	getAccountCalls.Store(0)
+	accountBody.Store(fmt.Sprintf(`{
+		"address":%q,
+		"balance":25000000,
+		"owner_permission":{"permission_name":"owner","threshold":1,"keys":[{"address":%q,"weight":1},{"address":%q,"weight":1}]}
+	}`, tronSelf, tronSelf, tronPartHex))
+	rMultisigTRX := payLive(t, h, "asset=TRX&network=tron&address="+tronSelf)
+	if getAccountCalls.Load() != 1 {
+		t.Errorf("TRX /live /wallet/getaccount calls = %d, want 1 (shared with balance fetch)", getAccountCalls.Load())
+	}
+	if !hasAlertCodeSev(rMultisigTRX.Alerts, "own_address_tron_permission", "warning") {
+		t.Fatalf("1-of-2 multisig Alerts = %+v, want warning own_address_tron_permission", rMultisigTRX.Alerts)
+	}
+
+	// 6. Upstream /wallet/getaccount failure on USDT -> tron_permission source reports error and is NOT cached!
+	h.cache.Delete("pay:tronperm:" + tronSelf)
+	failGetAccount.Store(true)
+	rErr := payLive(t, h, qUSDT)
+	if src := payLiveSource(t, rErr, "tron_permission"); src.Status != "error" || src.Error != "upstream_http_502" {
+		t.Fatalf("failed /wallet/getaccount source = %+v, want status=error error=upstream_http_502", src)
+	}
+}

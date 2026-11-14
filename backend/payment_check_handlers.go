@@ -67,10 +67,10 @@ type payHistoryResponse struct {
 
 type payAlert struct {
 	Severity string `json:"severity"` // critical | warning
-	Code     string `json:"code"`     // own_address_frozen | own_address_sanctioned | own_address_poisoner | own_address_flagged | own_address_eip7702 | counterfeit_received | sent_to_lookalike | counterparty_listed | poisoning_received
+	Code     string `json:"code"`     // own_address_frozen | own_address_sanctioned | own_address_poisoner | own_address_flagged | own_address_eip7702 | own_address_ata_owner | own_address_ata_delegate | own_address_tron_permission | counterfeit_received | sent_to_lookalike | counterparty_listed | poisoning_received
 	Message  string `json:"message"`
 	TxHash   string `json:"tx_hash,omitempty"`
-	Address  string `json:"address,omitempty"` // related address or contract (e.g. EIP-7702 delegate, listed counterparty)
+	Address  string `json:"address,omitempty"` // related address or contract (e.g. EIP-7702 delegate, ATA owner/delegate, TRON signer, listed counterparty)
 }
 
 type cachedPayHistory struct {
@@ -357,6 +357,179 @@ func formatListedSources(hits []string) string {
 	return strings.Join(labels, ", ")
 }
 
+func (h *APIHandler) ownTronPermissions(ctx context.Context, addr string) (tronAccountPerms, string) {
+	key := "pay:tronperm:" + addr
+	if h.cache != nil {
+		if v, ok := h.cache.Get(key); ok {
+			return v.(tronAccountPerms), ""
+		}
+	}
+	_, perms, code := fetchTronAccountOnce(ctx, "/wallet/getaccount", addr)
+	if code != "" {
+		return tronAccountPerms{}, code
+	}
+	if h.cache != nil {
+		h.cache.SetWithTTL(key, perms, payOwnCodeTTL)
+	}
+	return perms, ""
+}
+
+func tronForeignPermAddrs(addr string, perms tronAccountPerms) []string {
+	var out []string
+	addPerm := func(p *tronPermission) {
+		if p == nil {
+			return
+		}
+		for _, k := range p.Keys {
+			if k.Weight <= 0 {
+				continue
+			}
+			norm := normalizeTronPermKeyAddr(k.Address)
+			if norm != "" && norm != addr && !slices.Contains(out, norm) {
+				out = append(out, norm)
+			}
+		}
+	}
+	addPerm(perms.Owner)
+	for i := range perms.Active {
+		addPerm(&perms.Active[i])
+	}
+	return out
+}
+
+func payTronPermissionAlert(asset, addr string, perms tronAccountPerms, foreignHits riskPool) *payAlert {
+	evalOne := func(label string, p *tronPermission) *payAlert {
+		if p == nil || len(p.Keys) == 0 {
+			return nil
+		}
+		threshold := p.Threshold
+		if threshold <= 0 {
+			threshold = 1
+		}
+		var selfWeight int64
+		var foreignAddrs []string
+		for _, k := range p.Keys {
+			if k.Weight <= 0 {
+				continue
+			}
+			norm := normalizeTronPermKeyAddr(k.Address)
+			if norm == "" {
+				continue
+			}
+			if norm == addr {
+				selfWeight += k.Weight
+			} else if !slices.Contains(foreignAddrs, norm) {
+				foreignAddrs = append(foreignAddrs, norm)
+			}
+		}
+		firstForeign := ""
+		if len(foreignAddrs) > 0 {
+			firstForeign = foreignAddrs[0]
+		}
+		if selfWeight < threshold {
+			var msg string
+			switch {
+			case selfWeight == 0 && firstForeign != "":
+				msg = fmt.Sprintf("TRON %s has been reassigned to %s (threshold %d, your weight 0) — this key cannot sign alone and incoming %s may be controlled by another address.", label, firstForeign, threshold, asset)
+			case firstForeign != "":
+				msg = fmt.Sprintf("TRON %s requires threshold %d while this address holds weight %d alongside %s — this key cannot move %s alone.", label, threshold, selfWeight, firstForeign, asset)
+			default:
+				msg = fmt.Sprintf("TRON %s requires threshold %d while this address holds weight %d — this key cannot move %s alone.", label, threshold, selfWeight, asset)
+			}
+			return &payAlert{
+				Severity: "critical",
+				Code:     "own_address_tron_permission",
+				Message:  msg,
+				Address:  firstForeign,
+			}
+		}
+		if len(foreignAddrs) > 0 {
+			for _, fa := range foreignAddrs {
+				if hits := foreignHits[fa]; len(hits) > 0 {
+					return &payAlert{
+						Severity: "critical",
+						Code:     "own_address_tron_permission",
+						Message:  fmt.Sprintf("TRON %s grants signing weight to flagged address %s (%s) — revoke unauthorized keys immediately.", label, fa, formatListedSources(hits)),
+						Address:  fa,
+					}
+				}
+			}
+			return &payAlert{
+				Severity: "warning",
+				Code:     "own_address_tron_permission",
+				Message:  fmt.Sprintf("TRON %s includes co-signer %s (threshold %d, your weight %d) — verify all authorized keys on this multisig.", label, firstForeign, threshold, selfWeight),
+				Address:  firstForeign,
+			}
+		}
+		return nil
+	}
+
+	var warnCand *payAlert
+	if a := evalOne("owner permission", perms.Owner); a != nil {
+		if a.Severity == "critical" {
+			return a
+		}
+		warnCand = a
+	}
+	for i := range perms.Active {
+		lbl := "active permission"
+		if name := displayContractName(perms.Active[i].PermissionName); name != "" && name != "active" {
+			lbl = fmt.Sprintf("active permission %q", name)
+		}
+		if a := evalOne(lbl, &perms.Active[i]); a != nil {
+			if a.Severity == "critical" {
+				return a
+			}
+			if warnCand == nil {
+				warnCand = a
+			}
+		}
+	}
+	return warnCand
+}
+
+func paySolanaATAAlerts(asset, addr string, auths []solanaATAAuth, delegateHits riskPool) []payAlert {
+	var out []payAlert
+	for _, auth := range auths {
+		if !auth.Initialized {
+			continue
+		}
+		if auth.Owner != "" && auth.Owner != addr {
+			out = append(out, payAlert{
+				Severity: "critical",
+				Code:     "own_address_ata_owner",
+				Message:  fmt.Sprintf("Canonical %s token account (%s) is owned by %s instead of this wallet — incoming %s will be controlled by that address.", auth.Token, auth.ATA, auth.Owner, asset),
+				Address:  auth.Owner,
+			})
+		}
+		if auth.Delegate != "" && auth.Delegate != addr {
+			if auth.HasDelegatedAmt && auth.DelegatedAmount != nil && auth.DelegatedAmount.Sign() <= 0 {
+				continue
+			}
+			allowance := "an approved amount"
+			if auth.DelegatedAmount != nil {
+				allowance = formatUnits(auth.DelegatedAmount, auth.Decimals) + " " + auth.Token
+			}
+			if len(delegateHits[auth.Delegate]) > 0 {
+				out = append(out, payAlert{
+					Severity: "critical",
+					Code:     "own_address_ata_delegate",
+					Message:  fmt.Sprintf("Canonical %s token account (%s) has an active delegate approval (%s) to sanctioned address %s — incoming %s can be swept.", auth.Token, auth.ATA, allowance, auth.Delegate, asset),
+					Address:  auth.Delegate,
+				})
+			} else {
+				out = append(out, payAlert{
+					Severity: "warning",
+					Code:     "own_address_ata_delegate",
+					Message:  fmt.Sprintf("Canonical %s token account (%s) has an active delegate approval (%s) to %s — that address can transfer up to the approved amount.", auth.Token, auth.ATA, allowance, auth.Delegate),
+					Address:  auth.Delegate,
+				})
+			}
+		}
+	}
+	return out
+}
+
 func parsePaymentCheckParams(w http.ResponseWriter, r *http.Request) (asset, network, addr string, checksumWarn, ok bool) {
 	if r.Method != http.MethodGet {
 		writeError(w, "method not allowed", http.StatusMethodNotAllowed)
@@ -410,6 +583,9 @@ func (h *APIHandler) PaymentCheckLive(w http.ResponseWriter, r *http.Request) {
 		ownFreezeStates []stablecoinState
 		ownCode         evmCodeInfo
 		ownCodeErr      string
+		solATAAuths     []solanaATAAuth
+		tronPerms       tronAccountPerms
+		tronPermErr     string
 		localErr        error
 	)
 
@@ -424,9 +600,16 @@ func (h *APIHandler) PaymentCheckLive(w http.ResponseWriter, r *http.Request) {
 		case "btc":
 			balanceRows = fetchBTCBalances(balCtx, addr, heads)
 		case "sol":
-			balanceRows = fetchSolanaBalances(balCtx, rpcs, asset, addr)
+			balanceRows, solATAAuths = fetchSolanaBalancesAndAuth(balCtx, rpcs, asset, addr)
 		case "tron":
-			balanceRows = fetchTronBalances(balCtx, asset, addr)
+			if asset == "TRX" {
+				balanceRows, tronPerms, tronPermErr = fetchTronBalancesAndPerms(balCtx, asset, addr)
+				if tronPermErr == "" && h.cache != nil {
+					h.cache.SetWithTTL("pay:tronperm:"+addr, tronPerms, payOwnCodeTTL)
+				}
+			} else {
+				balanceRows = fetchTronBalances(balCtx, asset, addr)
+			}
 		default:
 			balanceRows = fetchEVMBalances(balCtx, rpcs, asset, network, addr)
 		}
@@ -482,6 +665,16 @@ func (h *APIHandler) PaymentCheckLive(w http.ResponseWriter, r *http.Request) {
 	if eip7702Chains[network] {
 		g.Go(func() error {
 			ownCode, ownCodeErr = h.ownAddressCode(ctx, network, addr, rpcs)
+			return nil
+		})
+	}
+
+	// 4c. Own address TRON account permissions (for non-TRX assets on TRON; TRX shares /wallet/getaccount with balance)
+	if network == "tron" && asset != "TRX" {
+		g.Go(func() error {
+			pCtx, pCancel := context.WithTimeout(ctx, payUpstreamTimeout)
+			defer pCancel()
+			tronPerms, tronPermErr = h.ownTronPermissions(pCtx, addr)
 			return nil
 		})
 	}
@@ -695,6 +888,38 @@ func (h *APIHandler) PaymentCheckLive(w http.ResponseWriter, r *http.Request) {
 	if ownCode.Kind == evmCodeDelegated {
 		alerts = append(alerts, payEIP7702Alert(ownCode.Delegate, delegateBS, delegateBSCode, delegateLocalHits))
 	}
+	if network == "sol" && len(solATAAuths) > 0 {
+		var solDelAddrs []string
+		for _, auth := range solATAAuths {
+			if auth.Delegate != "" && auth.Delegate != addr && !slices.Contains(solDelAddrs, auth.Delegate) {
+				solDelAddrs = append(solDelAddrs, auth.Delegate)
+			}
+		}
+		var solDelHits riskPool
+		if store != nil && len(solDelAddrs) > 0 {
+			var err error
+			solDelHits, err = store.riskPoolForAddresses(bgCtx, "sol", solDelAddrs)
+			if err != nil {
+				localErr = fmt.Errorf("unavailable")
+			}
+		}
+		alerts = append(alerts, paySolanaATAAlerts(asset, addr, solATAAuths, solDelHits)...)
+	}
+	if network == "tron" && tronPermErr == "" {
+		var tronForeignHits riskPool
+		if store != nil {
+			if foreignAddrs := tronForeignPermAddrs(addr, tronPerms); len(foreignAddrs) > 0 {
+				var err error
+				tronForeignHits, err = store.riskPoolForAddresses(bgCtx, "tron", foreignAddrs)
+				if err != nil {
+					localErr = fmt.Errorf("unavailable")
+				}
+			}
+		}
+		if a := payTronPermissionAlert(asset, addr, tronPerms, tronForeignHits); a != nil {
+			alerts = append(alerts, *a)
+		}
+	}
 	type txAlertCand struct {
 		prio  int
 		alert payAlert
@@ -823,6 +1048,11 @@ func (h *APIHandler) PaymentCheckLive(w http.ResponseWriter, r *http.Request) {
 			}
 			sources = append(sources, fSrc)
 		}
+		pSrc := riskSource{ID: "tron_permission", Status: "ok", Hosts: tronHosts}
+		if tronPermErr != "" {
+			pSrc.Status, pSrc.Error = "error", tronPermErr
+		}
+		sources = append(sources, pSrc)
 	default:
 		rpcHosts := hostsOf(rpcs...)
 		src := riskSource{ID: "rpc", Status: "ok", Hosts: rpcHosts}

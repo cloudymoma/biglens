@@ -220,43 +220,84 @@ func fetchEVMBalances(ctx context.Context, rpcs []string, asset, network, addr s
 	return rows
 }
 
-func fetchTronAccountBalanceOnce(ctx context.Context, path, addr string) (*big.Int, string) {
+type tronPermKey struct {
+	Address string `json:"address"`
+	Weight  int64  `json:"weight"`
+}
+
+type tronPermission struct {
+	PermissionName string        `json:"permission_name"`
+	Threshold      int64         `json:"threshold"`
+	Keys           []tronPermKey `json:"keys"`
+}
+
+type tronAccountPerms struct {
+	Owner  *tronPermission  `json:"owner_permission"`
+	Active []tronPermission `json:"active_permission"`
+}
+
+func normalizeTronPermKeyAddr(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	if parsed, _, err := parseChainAddress("tron", s); err == nil {
+		return parsed
+	}
+	if b58, err := tronHexToBase58(s); err == nil {
+		return b58
+	}
+	return displayContractName(s)
+}
+
+func fetchTronAccountOnce(ctx context.Context, path, addr string) (*big.Int, tronAccountPerms, string) {
 	payload, err := json.Marshal(map[string]any{
 		"address": addr,
 		"visible": true,
 	})
 	if err != nil {
-		return nil, "bad_request"
+		return nil, tronAccountPerms{}, "bad_request"
 	}
 	raw, code := tronGridDo(ctx, http.MethodPost, path, payload)
 	if code != "" {
-		return nil, code
+		return nil, tronAccountPerms{}, code
 	}
 	var rawObj map[string]json.RawMessage
 	if err := json.Unmarshal(raw, &rawObj); err != nil {
-		return nil, "bad_response"
+		return nil, tronAccountPerms{}, "bad_response"
 	}
 	if len(rawObj) == 0 {
 		// Unactivated TRON account returns `{}`.
-		return big.NewInt(0), ""
+		return big.NewInt(0), tronAccountPerms{}, ""
 	}
 	var parsed struct {
-		Address string `json:"address"`
-		Balance *int64 `json:"balance"`
+		Address          string           `json:"address"`
+		Balance          *int64           `json:"balance"`
+		OwnerPermission  *tronPermission  `json:"owner_permission"`
+		ActivePermission []tronPermission `json:"active_permission"`
 	}
 	if err := json.Unmarshal(raw, &parsed); err != nil {
-		return nil, "bad_response"
+		return nil, tronAccountPerms{}, "bad_response"
+	}
+	perms := tronAccountPerms{
+		Owner:  parsed.OwnerPermission,
+		Active: parsed.ActivePermission,
 	}
 	if parsed.Balance == nil {
-		if strings.TrimSpace(parsed.Address) == "" {
-			return nil, "bad_response"
+		if strings.TrimSpace(parsed.Address) == "" && parsed.OwnerPermission == nil && len(parsed.ActivePermission) == 0 {
+			return nil, tronAccountPerms{}, "bad_response"
 		}
-		return big.NewInt(0), ""
+		return big.NewInt(0), perms, ""
 	}
 	if *parsed.Balance < 0 {
-		return nil, "bad_response"
+		return nil, tronAccountPerms{}, "bad_response"
 	}
-	return big.NewInt(*parsed.Balance), ""
+	return big.NewInt(*parsed.Balance), perms, ""
+}
+
+func fetchTronAccountBalanceOnce(ctx context.Context, path, addr string) (*big.Int, string) {
+	bal, _, code := fetchTronAccountOnce(ctx, path, addr)
+	return bal, code
 }
 
 func fetchTronTRC20BalanceOnce(ctx context.Context, path, contract, addr, hex20 string) (*big.Int, string) {
@@ -297,6 +338,11 @@ func fetchTronTRC20BalanceOnce(ctx context.Context, path, contract, addr, hex20 
 // fetchTronBalances queries solidified and latest balances on TRON for TRX or
 // registry TRC-20 contracts. SafeDelta is always "" on TRON.
 func fetchTronBalances(ctx context.Context, asset, addr string) []payBalanceRow {
+	rows, _, _ := fetchTronBalancesAndPerms(ctx, asset, addr)
+	return rows
+}
+
+func fetchTronBalancesAndPerms(ctx context.Context, asset, addr string) ([]payBalanceRow, tronAccountPerms, string) {
 	ctx, cancel := context.WithTimeout(ctx, payUpstreamTimeout)
 	defer cancel()
 
@@ -304,36 +350,37 @@ func fetchTronBalances(ctx context.Context, asset, addr string) []payBalanceRow 
 		row := payBalanceRow{Label: "TRX", Contract: "", Tier: tierNative}
 		var (
 			latVal, solVal   *big.Int
+			latPerms         tronAccountPerms
 			latCode, solCode string
 			wg               sync.WaitGroup
 		)
 		wg.Add(2)
 		go func() {
 			defer wg.Done()
-			latVal, latCode = fetchTronAccountBalanceOnce(ctx, "/wallet/getaccount", addr)
+			latVal, latPerms, latCode = fetchTronAccountOnce(ctx, "/wallet/getaccount", addr)
 		}()
 		go func() {
 			defer wg.Done()
-			solVal, solCode = fetchTronAccountBalanceOnce(ctx, "/walletsolidity/getaccount", addr)
+			solVal, _, solCode = fetchTronAccountOnce(ctx, "/walletsolidity/getaccount", addr)
 		}()
 		wg.Wait()
 		if latCode != "" {
 			row.Error = latCode
-			return []payBalanceRow{row}
+			return []payBalanceRow{row}, tronAccountPerms{}, latCode
 		}
 		if solCode != "" {
 			row.Error = solCode
-			return []payBalanceRow{row}
+			return []payBalanceRow{row}, latPerms, ""
 		}
 		row.Finalized = formatUnits(solVal, 6)
 		row.SafeDelta = ""
 		row.LatestDelta = formatSignedUnits(new(big.Int).Sub(latVal, solVal), 6)
-		return []payBalanceRow{row}
+		return []payBalanceRow{row}, latPerms, ""
 	}
 
 	toks := tokensFor(asset, "tron")
 	if len(toks) == 0 {
-		return nil
+		return nil, tronAccountPerms{}, ""
 	}
 	hex20, err := tronBase58ToHex(addr)
 	if err != nil {
@@ -341,7 +388,7 @@ func fetchTronBalances(ctx context.Context, asset, addr string) []payBalanceRow 
 		for i, tok := range toks {
 			rows[i] = payBalanceRow{Label: tok.Label, Contract: tok.Contract, Tier: tok.Tier, Error: "bad_request"}
 		}
-		return rows
+		return rows, tronAccountPerms{}, ""
 	}
 
 	rows := make([]payBalanceRow, len(toks))
@@ -377,7 +424,7 @@ func fetchTronBalances(ctx context.Context, asset, addr string) []payBalanceRow 
 		row.LatestDelta = formatSignedUnits(new(big.Int).Sub(latVal, solVal), tok.Decimals)
 		rows[i] = row
 	}
-	return rows
+	return rows, tronAccountPerms{}, ""
 }
 
 const payBTCBalanceMaxPages = 4
@@ -544,13 +591,24 @@ func fetchSolanaNativeBalanceOnce(ctx context.Context, rpcs []string, addr, comm
 	return new(big.Int).SetUint64(*out.Value), ""
 }
 
-func fetchSolanaSPLBalanceOnce(ctx context.Context, rpcs []string, ata, commitment string) (*big.Int, string) {
+type solanaATAAuth struct {
+	Initialized     bool
+	Token           string
+	Decimals        int
+	ATA             string
+	Owner           string
+	Delegate        string
+	DelegatedAmount *big.Int
+	HasDelegatedAmt bool
+}
+
+func fetchSolanaSPLAccountOnce(ctx context.Context, rpcs []string, ata, commitment string) (*big.Int, solanaATAAuth, string) {
 	res, code := solanaRPCFailover(ctx, rpcs, "getAccountInfo", ata, map[string]any{
 		"encoding":   "jsonParsed",
 		"commitment": commitment,
 	})
 	if code != "" {
-		return nil, code
+		return nil, solanaATAAuth{}, code
 	}
 	var out struct {
 		Value *struct {
@@ -559,21 +617,28 @@ func fetchSolanaSPLBalanceOnce(ctx context.Context, rpcs []string, ata, commitme
 		} `json:"value"`
 	}
 	if err := json.Unmarshal(res, &out); err != nil {
-		return nil, "bad_response"
+		return nil, solanaATAAuth{}, "bad_response"
 	}
 	if out.Value == nil {
-		return big.NewInt(0), ""
+		return big.NewInt(0), solanaATAAuth{}, ""
 	}
 	if out.Value.Owner == solanaSystemProgramID {
 		var rawData []string
 		if err := json.Unmarshal(out.Value.Data, &rawData); err == nil && len(rawData) >= 1 && rawData[0] == "" {
-			return big.NewInt(0), ""
+			return big.NewInt(0), solanaATAAuth{}, ""
 		}
-		return nil, "bad_response"
+		return nil, solanaATAAuth{}, "bad_response"
 	}
+	// Note: closeAuthority is intentionally omitted — it can only close an empty
+	// (0-balance) token account, never transfer or lock non-zero funds.
 	var parsedData struct {
 		Parsed struct {
 			Info struct {
+				Owner           string `json:"owner"`
+				Delegate        string `json:"delegate"`
+				DelegatedAmount *struct {
+					Amount string `json:"amount"`
+				} `json:"delegatedAmount"`
 				TokenAmount struct {
 					Amount string `json:"amount"`
 				} `json:"tokenAmount"`
@@ -581,18 +646,39 @@ func fetchSolanaSPLBalanceOnce(ctx context.Context, rpcs []string, ata, commitme
 		} `json:"parsed"`
 	}
 	if err := json.Unmarshal(out.Value.Data, &parsedData); err != nil {
-		return nil, "bad_response"
+		return nil, solanaATAAuth{}, "bad_response"
 	}
 	n, ok := new(big.Int).SetString(strings.TrimSpace(parsedData.Parsed.Info.TokenAmount.Amount), 10)
 	if !ok {
-		return nil, "bad_response"
+		return nil, solanaATAAuth{}, "bad_response"
 	}
-	return n, ""
+	auth := solanaATAAuth{
+		Initialized: true,
+		Owner:       displayContractName(parsedData.Parsed.Info.Owner),
+		Delegate:    displayContractName(parsedData.Parsed.Info.Delegate),
+	}
+	if da := parsedData.Parsed.Info.DelegatedAmount; da != nil {
+		auth.HasDelegatedAmt = true
+		if dn, ok := new(big.Int).SetString(strings.TrimSpace(da.Amount), 10); ok {
+			auth.DelegatedAmount = dn
+		}
+	}
+	return n, auth, ""
+}
+
+func fetchSolanaSPLBalanceOnce(ctx context.Context, rpcs []string, ata, commitment string) (*big.Int, string) {
+	val, _, code := fetchSolanaSPLAccountOnce(ctx, rpcs, ata, commitment)
+	return val, code
 }
 
 // fetchSolanaBalances queries processed, confirmed, and finalized balances for
 // native SOL or canonical ATA of registry SPL tokens (USDT, USDC).
 func fetchSolanaBalances(ctx context.Context, rpcs []string, asset, addr string) []payBalanceRow {
+	rows, _ := fetchSolanaBalancesAndAuth(ctx, rpcs, asset, addr)
+	return rows
+}
+
+func fetchSolanaBalancesAndAuth(ctx context.Context, rpcs []string, asset, addr string) ([]payBalanceRow, []solanaATAAuth) {
 	ctx, cancel := context.WithTimeout(ctx, payUpstreamTimeout)
 	defer cancel()
 
@@ -602,7 +688,7 @@ func fetchSolanaBalances(ctx context.Context, rpcs []string, asset, addr string)
 		row := payBalanceRow{Label: "SOL", Contract: "", Tier: tierNative}
 		if len(rpcs) == 0 {
 			row.Error = "not_configured"
-			return []payBalanceRow{row}
+			return []payBalanceRow{row}, nil
 		}
 		var vals [3]*big.Int
 		var codes [3]string
@@ -618,21 +704,22 @@ func fetchSolanaBalances(ctx context.Context, rpcs []string, asset, addr string)
 		for _, c := range codes {
 			if c != "" {
 				row.Error = c
-				return []payBalanceRow{row}
+				return []payBalanceRow{row}, nil
 			}
 		}
 		procVal, confVal, finVal := vals[0], vals[1], vals[2]
 		row.Finalized = formatUnits(finVal, 9)
 		row.SafeDelta = formatSignedUnits(new(big.Int).Sub(confVal, finVal), 9)
 		row.LatestDelta = formatSignedUnits(new(big.Int).Sub(procVal, confVal), 9)
-		return []payBalanceRow{row}
+		return []payBalanceRow{row}, nil
 	}
 
 	toks := tokensFor(asset, "sol")
 	if len(toks) == 0 {
-		return nil
+		return nil, nil
 	}
 	rows := make([]payBalanceRow, len(toks))
+	var outAuths []solanaATAAuth
 	for idx, tok := range toks {
 		row := payBalanceRow{Label: tok.Label, Contract: tok.Contract, Tier: tok.Tier}
 		if len(rpcs) == 0 {
@@ -647,16 +734,27 @@ func fetchSolanaBalances(ctx context.Context, rpcs []string, asset, addr string)
 			continue
 		}
 		var vals [3]*big.Int
+		var auths [3]solanaATAAuth
 		var codes [3]string
 		var wg sync.WaitGroup
 		for i, c := range commitments {
 			wg.Add(1)
 			go func(i int, c string) {
 				defer wg.Done()
-				vals[i], codes[i] = fetchSolanaSPLBalanceOnce(ctx, rpcs, ata, c)
+				vals[i], auths[i], codes[i] = fetchSolanaSPLAccountOnce(ctx, rpcs, ata, c)
 			}(i, c)
 		}
 		wg.Wait()
+		for i := range commitments {
+			if codes[i] == "" && auths[i].Initialized {
+				a := auths[i]
+				a.Token = tok.Label
+				a.Decimals = tok.Decimals
+				a.ATA = ata
+				outAuths = append(outAuths, a)
+				break
+			}
+		}
 		var errCode string
 		for _, c := range codes {
 			if c != "" {
@@ -675,5 +773,5 @@ func fetchSolanaBalances(ctx context.Context, rpcs []string, asset, addr string)
 		row.LatestDelta = formatSignedUnits(new(big.Int).Sub(procVal, confVal), tok.Decimals)
 		rows[idx] = row
 	}
-	return rows
+	return rows, outAuths
 }
