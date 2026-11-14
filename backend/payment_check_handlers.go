@@ -423,8 +423,13 @@ func payTronPermissionAlert(asset, addr string, perms tronAccountPerms, foreignH
 		if threshold <= 0 {
 			threshold = 1
 		}
-		var selfWeight int64
-		var foreignAddrs []string
+		var (
+			selfWeight      int64
+			foreignWeight   int64
+			foreignAddrs    []string
+			soloForeignAddr string
+		)
+		foreignWeights := make(map[string]int64)
 		for _, k := range p.Keys {
 			if k.Weight <= 0 {
 				continue
@@ -435,8 +440,15 @@ func payTronPermissionAlert(asset, addr string, perms tronAccountPerms, foreignH
 			}
 			if norm == addr {
 				selfWeight += k.Weight
-			} else if !slices.Contains(foreignAddrs, norm) {
-				foreignAddrs = append(foreignAddrs, norm)
+			} else {
+				foreignWeight += k.Weight
+				foreignWeights[norm] += k.Weight
+				if !slices.Contains(foreignAddrs, norm) {
+					foreignAddrs = append(foreignAddrs, norm)
+				}
+				if soloForeignAddr == "" && foreignWeights[norm] >= threshold {
+					soloForeignAddr = norm
+				}
 			}
 		}
 		firstForeign := ""
@@ -484,10 +496,38 @@ func payTronPermissionAlert(asset, addr string, perms tronAccountPerms, foreignH
 			}
 		}
 		if len(foreignAddrs) > 0 {
+			if canMoveOrReassign && foreignWeight >= threshold {
+				if soloForeignAddr != "" {
+					return &payAlert{
+						Severity: "critical",
+						Code:     "own_address_tron_permission",
+						Message:  fmt.Sprintf("TRON %s allows %s (weight %d, threshold %d) to move %s or update permissions unilaterally without your signature.", label, soloForeignAddr, foreignWeights[soloForeignAddr], threshold, asset),
+						Address:  soloForeignAddr,
+					}
+				}
+				return &payAlert{
+					Severity: "critical",
+					Code:     "own_address_tron_permission",
+					Message:  fmt.Sprintf("TRON %s allows foreign keys (%s; combined weight %d, threshold %d) to move %s or update permissions without your signature.", label, firstForeign, foreignWeight, threshold, asset),
+					Address:  firstForeign,
+				}
+			}
+			if !canMoveOrReassign {
+				return &payAlert{
+					Severity: "warning",
+					Code:     "own_address_tron_permission",
+					Message:  fmt.Sprintf("TRON %s delegates non-transfer operations (e.g. staking/resource delegation) to %s — it cannot transfer %s or update permissions.", label, firstForeign, asset),
+					Address:  firstForeign,
+				}
+			}
+			msg := fmt.Sprintf("TRON %s includes co-signer %s (weight %d of threshold %d; your weight %d) — that key cannot meet the threshold alone, but verify it is authorized.", label, firstForeign, foreignWeights[firstForeign], threshold, selfWeight)
+			if len(foreignAddrs) > 1 {
+				msg = fmt.Sprintf("TRON %s includes %d co-signers (%s; combined weight %d of threshold %d; your weight %d) — those keys cannot meet the threshold without your signature, but verify all are authorized.", label, len(foreignAddrs), firstForeign, foreignWeight, threshold, selfWeight)
+			}
 			return &payAlert{
 				Severity: "warning",
 				Code:     "own_address_tron_permission",
-				Message:  fmt.Sprintf("TRON %s includes co-signer %s (threshold %d, your weight %d) — verify all authorized keys on this multisig.", label, firstForeign, threshold, selfWeight),
+				Message:  msg,
 				Address:  firstForeign,
 			}
 		}

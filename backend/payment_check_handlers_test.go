@@ -2520,7 +2520,7 @@ func TestPaymentCheckLiveTronAccountPermissions(t *testing.T) {
 		t.Fatalf("stealth active_permission hijack Alerts = %+v, want critical own_address_tron_permission with normalized base58 Address=%s", rActiveHijack.Alerts, tronPartner)
 	}
 
-	// 5. 1-of-2 multisig on TRX (self weight 1 >= threshold 1 alongside co-signer, reusing TRX /wallet/getaccount with 1 call!) -> warning!
+	// 5a. 1-of-2 multisig on TRX where foreign key ALSO has weight 1 >= threshold 1 (can move TRX alone!) -> critical!
 	h.cache.Delete("pay:tronperm:" + tronSelf)
 	getAccountCalls.Store(0)
 	accountBody.Store(fmt.Sprintf(`{
@@ -2528,12 +2528,24 @@ func TestPaymentCheckLiveTronAccountPermissions(t *testing.T) {
 		"balance":25000000,
 		"owner_permission":{"permission_name":"owner","threshold":1,"keys":[{"address":%q,"weight":1},{"address":%q,"weight":1}]}
 	}`, tronSelf, tronSelf, tronPartHex))
-	rMultisigTRX := payLive(t, h, "asset=TRX&network=tron&address="+tronSelf)
+	rForeignSoloTRX := payLive(t, h, "asset=TRX&network=tron&address="+tronSelf)
 	if getAccountCalls.Load() != 1 {
 		t.Errorf("TRX /live /wallet/getaccount calls = %d, want 1 (shared with balance fetch)", getAccountCalls.Load())
 	}
-	if !hasAlertCodeSev(rMultisigTRX.Alerts, "own_address_tron_permission", "warning") {
-		t.Fatalf("1-of-2 multisig Alerts = %+v, want warning own_address_tron_permission", rMultisigTRX.Alerts)
+	if !hasAlertCodeSev(rForeignSoloTRX.Alerts, "own_address_tron_permission", "critical") {
+		t.Fatalf("1-of-2 multisig where foreign key meets threshold alone Alerts = %+v, want critical own_address_tron_permission", rForeignSoloTRX.Alerts)
+	}
+
+	// 5b. Threshold 2 where self has weight 2 (>= 2) and backup co-signer has weight 1 (< 2, cannot act alone!) -> warning!
+	h.cache.Delete("pay:tronperm:" + tronSelf)
+	accountBody.Store(fmt.Sprintf(`{
+		"address":%q,
+		"balance":25000000,
+		"owner_permission":{"permission_name":"owner","threshold":2,"keys":[{"address":%q,"weight":2},{"address":%q,"weight":1}]}
+	}`, tronSelf, tronSelf, tronPartHex))
+	rBackupCosigner := payLive(t, h, "asset=TRX&network=tron&address="+tronSelf)
+	if hasAlertCodeSev(rBackupCosigner.Alerts, "own_address_tron_permission", "critical") || !hasAlertCodeSev(rBackupCosigner.Alerts, "own_address_tron_permission", "warning") {
+		t.Fatalf("weighted co-signer below threshold Alerts = %+v, want warning own_address_tron_permission", rBackupCosigner.Alerts)
 	}
 
 	// 6. Upstream /wallet/getaccount failure on USDT -> tron_permission source reports error and is NOT cached!
@@ -2559,11 +2571,12 @@ func TestPaymentCheckLiveTronAccountPermissions(t *testing.T) {
 		t.Fatalf("energy-rental active_permission Alerts = %+v, want warning (never critical)", rEnergyRental.Alerts)
 	}
 
-	// 8. Active permission with TriggerSmartContract (ID 31 -> byte 3 = 0x80) or AccountPermissionUpdateContract (ID 46 -> byte 5 = 0x40) -> critical!
+	// 8. Active permission with TriggerSmartContract (31), AccountPermissionUpdateContract (46), TransferContract (1), or WitnessCreateContract (5 -> byte 0 = 0x20, burns 9,999 TRX) -> critical!
 	for name, opsHex := range map[string]string{
 		"trigger_smart_contract_31": "0000008000000000000000000000000000000000000000000000000000000000",
 		"permission_update_46":      "0000000000400000000000000000000000000000000000000000000000000000",
 		"transfer_trx_1":            "0200000000000000000000000000000000000000000000000000000000000000",
+		"witness_create_5":          "2000000000000000000000000000000000000000000000000000000000000000",
 	} {
 		h.cache.Delete("pay:tronperm:" + tronSelf)
 		accountBody.Store(fmt.Sprintf(`{
@@ -2669,6 +2682,7 @@ func TestPaymentCheckLiveSolanaNonCanonicalTokenBalances(t *testing.T) {
 	var (
 		byOwnerCalls atomic.Int32
 		includeAux   atomic.Bool
+		failByOwner  atomic.Bool
 	)
 
 	solSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -2687,6 +2701,10 @@ func TestPaymentCheckLiveSolanaNonCanonicalTokenBalances(t *testing.T) {
 			fmt.Fprintf(w, `{"jsonrpc":"2.0","id":1,"result":{"context":{"slot":454805000},"value":{"owner":"TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA","data":{"program":"spl-token","parsed":{"type":"account","info":{"owner":%q,"tokenAmount":{"amount":"50000000","decimals":6}}}}}}}`, solSelf)
 		case "getTokenAccountsByOwner":
 			byOwnerCalls.Add(1)
+			if failByOwner.Load() {
+				w.Write([]byte(`{"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"Indexed requests require a personal token"}}`))
+				return
+			}
 			if !includeAux.Load() {
 				fmt.Fprintf(w, `{"jsonrpc":"2.0","id":1,"result":{"context":{"slot":454805000},"value":[
 					{"pubkey":%q,"account":{"data":{"program":"spl-token","parsed":{"type":"account","info":{"owner":%q,"state":"initialized","tokenAmount":{"amount":"50000000","decimals":6}}}}}}
@@ -2745,6 +2763,17 @@ func TestPaymentCheckLiveSolanaNonCanonicalTokenBalances(t *testing.T) {
 	}
 	if !hasAlertCodeSev(r2.Alerts, "own_address_ata_delegate", "warning") {
 		t.Fatalf("Alerts = %+v, want warning own_address_ata_delegate from non-canonical account delegate", r2.Alerts)
+	}
+
+	// 3. When getTokenAccountsByOwner fails on all RPCs (e.g. publicnode rejecting indexed requests),
+	// canonical row still succeeds AND a degraded non-canonical row surfaces the error (never silently indistinguishable from "none exist").
+	failByOwner.Store(true)
+	r3 := payLive(t, h, q)
+	if len(r3.Balance) != 2 || r3.Balance[0].Error != "" || r3.Balance[0].Finalized != "50" || r3.Balance[1].Error != "indexed_rpc_disabled" {
+		t.Fatalf("Balance when getTokenAccountsByOwner fails = %+v, want canonical 50 USDC + degraded non-canonical row with Error=indexed_rpc_disabled", r3.Balance)
+	}
+	if r3.BalanceError != "" {
+		t.Errorf("top-level BalanceError = %q, want empty when canonical row succeeded", r3.BalanceError)
 	}
 }
 

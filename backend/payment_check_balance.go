@@ -316,6 +316,7 @@ type tronPermission struct {
 var tronDangerousContractTypes = []int{
 	1,  // TransferContract (native TRX transfer)
 	2,  // TransferAssetContract (TRC-10 transfer)
+	5,  // WitnessCreateContract (burns 9,999 TRX SR application fee)
 	6,  // AssetIssueContract (burns 1,024 TRX issue fee)
 	9,  // ParticipateAssetIssueContract (sends TRX to token issuer)
 	30, // CreateSmartContract (deploys contract + can transfer call_value TRX/TRC-10)

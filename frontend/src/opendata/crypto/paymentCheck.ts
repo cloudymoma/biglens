@@ -580,6 +580,7 @@ const PAY_ERROR_TEXT: Record<string, string> = {
   bad_response: 'unexpected response',
   bad_request: 'bad request',
   no_rpc: 'no RPC configured',
+  indexed_rpc_disabled: 'indexed RPC disabled on endpoint',
   unavailable: 'unavailable',
 };
 

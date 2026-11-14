@@ -6,6 +6,7 @@ import (
 	"database/sql/driver"
 	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"io"
 	"math/big"
 	"net/http"
@@ -1305,5 +1306,98 @@ func TestApplyFakeTokenSetQueriesOnlyCandidateContracts(t *testing.T) {
 	}
 	if txs[0].TokenTier != tierCounterfeit {
 		t.Fatalf("TokenTier = %q, want tierCounterfeit", txs[0].TokenTier)
+	}
+}
+
+func TestApplyFlagsBTCCoInputsLinearTimeAndNoCoInputTrust(t *testing.T) {
+	// 1. Correctness: secondary co-inputs must NOT enter trust (so a later tx matching a
+	// secondary batch UTXO is not misflagged), while primary counterparties DO enter trust.
+	const (
+		primary1 = "1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa"
+		coInput1 = "1BoatSLRHtKNngkdXEeobR76b53LETtpyT"
+		mimicCo  = "1Boat999999999999999999999999TtpyT"
+		mimicPri = "1A1zP9999999999999999999999999vfNa"
+	)
+	txs := []payTx{
+		{
+			TxHash:       "tx_newer_mimic_co",
+			Direction:    "in",
+			Timestamp:    "2026-10-08T12:03:00Z",
+			Amount:       "0.5",
+			Symbol:       "BTC",
+			TokenTier:    tierNative,
+			Counterparty: mimicCo,
+			Block:        970603,
+		},
+		{
+			TxHash:       "tx_newer_mimic_pri",
+			Direction:    "in",
+			Timestamp:    "2026-10-08T12:02:00Z",
+			Amount:       "0.5",
+			Symbol:       "BTC",
+			TokenTier:    tierNative,
+			Counterparty: mimicPri,
+			Block:        970602,
+		},
+		{
+			TxHash:         "tx_older_batch",
+			Direction:      "in",
+			Timestamp:      "2026-10-08T12:00:00Z",
+			Amount:         "1.0",
+			Symbol:         "BTC",
+			TokenTier:      tierNative,
+			Counterparty:   primary1,
+			InputAddresses: []string{primary1, coInput1},
+			Block:          970600,
+		},
+	}
+	applyFlags(txs, "BTC", familyBTC)
+	if slices.Contains(txs[0].Flags, "lookalike") {
+		t.Fatalf("tx matching secondary co-input got Flags = %v, want no lookalike (co-inputs must not enter trust)", txs[0].Flags)
+	}
+	if !slices.Contains(txs[1].Flags, "lookalike") {
+		t.Fatalf("tx matching primary counterparty got Flags = %v, want lookalike", txs[1].Flags)
+	}
+
+	// 2. Performance regression guard: 200 incoming BTC txs × 50 distinct inputs each
+	// previously took ~15.9s due to quadratic co-input trust growth + linear scan.
+	heavy := make([]payTx, 200)
+	base := time.Date(2026, 10, 8, 0, 0, 0, 0, time.UTC)
+	for i := range heavy {
+		inputs := make([]string, 50)
+		for j := range inputs {
+			inputs[j] = fmt.Sprintf("bc1q%04x%026d%04x", i, i*100+j, j)
+		}
+		heavy[i] = payTx{
+			TxHash:         fmt.Sprintf("tx_%04d", i),
+			Direction:      "in",
+			Timestamp:      base.Add(time.Duration(200-i) * time.Minute).Format(time.RFC3339),
+			Amount:         "0.25",
+			Symbol:         "BTC",
+			TokenTier:      tierNative,
+			Counterparty:   inputs[0],
+			InputAddresses: inputs,
+			Block:          uint64(970800 - i),
+		}
+	}
+	start := time.Now()
+	applyFlags(heavy, "BTC", familyBTC)
+	elapsed := time.Since(start)
+	t.Logf("applyFlags on 200 BTC txs × 50 distinct inputs: %v", elapsed)
+	if elapsed > time.Second {
+		t.Fatalf("applyFlags on 200 txs × 50 inputs took %v, want <= 1s (O(N) indexed)", elapsed)
+	}
+
+	// 3. Large input batch local list screening (> 1,000 distinct inputs chunked cleanly).
+	store := newTestRiskStore(t)
+	targetOFAC := heavy[199].InputAddresses[49]
+	if err := store.replaceList(context.Background(), "ofac", []listEntry{{Address: targetOFAC, Label: "SDN"}}, "h", time.Now()); err != nil {
+		t.Fatalf("replaceList: %v", err)
+	}
+	if err := applyLocalHits(context.Background(), store, "btc", heavy); err != nil {
+		t.Fatalf("applyLocalHits on 10,000 inputs: %v", err)
+	}
+	if !slices.Contains(heavy[199].Flags, "counterparty_listed") || heavy[199].flaggedCounterparty != targetOFAC {
+		t.Fatalf("heavy[199] Flags=%v flaggedCounterparty=%q, want counterparty_listed on %s", heavy[199].Flags, heavy[199].flaggedCounterparty, targetOFAC)
 	}
 }

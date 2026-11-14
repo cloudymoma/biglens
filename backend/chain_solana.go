@@ -221,7 +221,15 @@ func solanaRPC(ctx context.Context, rpcURL, method string, params ...any) (json.
 		return nil, "bad_response"
 	}
 	if len(envelope.Error) > 0 && string(envelope.Error) != "null" {
-		return nil, "bad_response"
+		errLow := strings.ToLower(string(envelope.Error))
+		switch {
+		case strings.Contains(errLow, "personal token") || strings.Contains(errLow, "indexed request"):
+			return nil, "indexed_rpc_disabled"
+		case strings.Contains(errLow, "rate limit") || strings.Contains(errLow, "too many requests"):
+			return nil, "rate_limited"
+		default:
+			return nil, "bad_response"
+		}
 	}
 	return envelope.Result, ""
 }

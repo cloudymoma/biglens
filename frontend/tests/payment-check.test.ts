@@ -238,4 +238,8 @@ test('Step 3 BTC multi-input incoming transfers surface co-input addresses in La
     liveSrc.includes('input_addresses') && detailSrc.includes('input_addresses'),
     'PaymentLivePanels and PaymentTxDetail must surface tx.input_addresses on multi-input BTC transfers',
   );
+  assert.equal(
+    payCheck.formatPayError('indexed_rpc_disabled'),
+    'indexed RPC disabled on endpoint',
+  );
 });

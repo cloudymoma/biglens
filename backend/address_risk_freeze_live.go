@@ -253,11 +253,11 @@ type solanaOwnedAccount struct {
 // checkSolanaFreezeAllAccounts reports a token as frozen when any of addr's
 // token accounts for its mint is frozen. ok is false when any lookup failed.
 func checkSolanaFreezeAllAccounts(ctx context.Context, rpcs []string, addr string, toks []registryToken) ([]issuerFreezeState, bool) {
-	states, _, ok := fetchSolanaOwnedAccountsByMint(ctx, rpcs, addr, toks)
-	return states, ok
+	states, _, errCode := fetchSolanaOwnedAccountsByMint(ctx, rpcs, addr, toks)
+	return states, errCode == ""
 }
 
-func fetchSolanaOwnedAccountsByMint(ctx context.Context, rpcs []string, addr string, toks []registryToken) ([]issuerFreezeState, [][]solanaOwnedAccount, bool) {
+func fetchSolanaOwnedAccountsByMint(ctx context.Context, rpcs []string, addr string, toks []registryToken) ([]issuerFreezeState, [][]solanaOwnedAccount, string) {
 	budget := riskSourceTimeout / 2
 	if d, has := ctx.Deadline(); has {
 		budget = time.Until(d) / 2
@@ -267,7 +267,7 @@ func fetchSolanaOwnedAccountsByMint(ctx context.Context, rpcs []string, addr str
 
 	states := make([]issuerFreezeState, len(toks))
 	byTok := make([][]solanaOwnedAccount, len(toks))
-	oks := make([]bool, len(toks))
+	codes := make([]string, len(toks))
 	var wg sync.WaitGroup
 	for i, tok := range toks {
 		wg.Add(1)
@@ -277,6 +277,7 @@ func fetchSolanaOwnedAccountsByMint(ctx context.Context, rpcs []string, addr str
 				map[string]string{"mint": tok.Contract},
 				map[string]string{"encoding": "jsonParsed", "commitment": "confirmed"})
 			if code != "" {
+				codes[i] = code
 				return
 			}
 			var parsed struct {
@@ -302,6 +303,7 @@ func fetchSolanaOwnedAccountsByMint(ctx context.Context, rpcs []string, addr str
 				} `json:"value"`
 			}
 			if json.Unmarshal(res, &parsed) != nil {
+				codes[i] = "bad_response"
 				return
 			}
 			frozen := false
@@ -330,21 +332,24 @@ func fetchSolanaOwnedAccountsByMint(ctx context.Context, rpcs []string, addr str
 			}
 			states[i] = issuerFreezeState{Token: tok.Label, Contract: tok.Contract, Frozen: frozen}
 			byTok[i] = accts
-			oks[i] = true
 		}(i, tok)
 	}
 	wg.Wait()
-	for _, ok := range oks {
-		if !ok {
-			return nil, nil, false
+	for _, c := range codes {
+		if c != "" {
+			return nil, nil, c
 		}
 	}
-	return states, byTok, true
+	return states, byTok, ""
 }
 
 // checkSolanaFreezeAndAuxAccounts shares one getTokenAccountsByOwner call per
 // mint on Solana Payment Check to compute live freeze states AND discover any
 // non-canonical SPL token accounts (balances + active delegate approvals).
+// When getTokenAccountsByOwner fails across all RPCs, it falls back to the
+// canonical-ATA freeze check AND emits a degraded "<Token> (non-canonical)"
+// balance row so "couldn't check non-canonical accounts" is never confused
+// with "no non-canonical accounts exist".
 func checkSolanaFreezeAndAuxAccounts(
 	ctx context.Context,
 	rpcs []string,
@@ -365,10 +370,19 @@ func checkSolanaFreezeAndAuxAccounts(
 	fCtx, cancel := context.WithTimeout(ctx, riskSourceTimeout)
 	defer cancel()
 
-	states, byTok, ok := fetchSolanaOwnedAccountsByMint(fCtx, rpcs, addr, toks)
-	if !ok {
+	states, byTok, byOwnerErr := fetchSolanaOwnedAccountsByMint(fCtx, rpcs, addr, toks)
+	if byOwnerErr != "" {
 		states, code := checkIssuerFreezeCanonicalSolana(fCtx, rpcs, addr, toks)
-		return states, nil, nil, code
+		degradedAux := make([]payBalanceRow, len(toks))
+		for i, tok := range toks {
+			degradedAux[i] = payBalanceRow{
+				Label:    tok.Label + " (non-canonical)",
+				Contract: tok.Contract,
+				Tier:     tok.Tier,
+				Error:    byOwnerErr,
+			}
+		}
+		return states, degradedAux, nil, code
 	}
 
 	var auxRows []payBalanceRow
@@ -431,14 +445,12 @@ func checkSolanaFreezeAndAuxAccounts(
 			errCode = prCode
 		}
 		if errCode != "" {
-			if auxConf.Sign() > 0 {
-				auxRows = append(auxRows, payBalanceRow{
-					Label:    label,
-					Contract: auxContract,
-					Tier:     tok.Tier,
-					Error:    errCode,
-				})
-			}
+			auxRows = append(auxRows, payBalanceRow{
+				Label:    label,
+				Contract: auxContract,
+				Tier:     tok.Tier,
+				Error:    errCode,
+			})
 			continue
 		}
 		if auxFin.Sign() > 0 || auxConf.Sign() > 0 || auxProc.Sign() > 0 {

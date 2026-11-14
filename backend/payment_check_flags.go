@@ -97,42 +97,108 @@ func normalizeMimicSymbol(s string) string {
 	return out
 }
 
+func lookalikeParts(raw string, fam chainFamily) (kind, first4, last4, body string, ok bool) {
+	s := strings.TrimSpace(raw)
+	switch fam {
+	case familyEVM:
+		body = strings.TrimPrefix(strings.ToLower(s), "0x")
+		kind = "evm"
+	case familyTron:
+		body = strings.TrimPrefix(s, "T")
+		kind = "tron"
+	case familyBTC:
+		ls := strings.ToLower(s)
+		switch {
+		case strings.HasPrefix(ls, "bc1q"):
+			kind, body = "bc1q", ls[4:]
+		case strings.HasPrefix(ls, "bc1p"):
+			kind, body = "bc1p", ls[4:]
+		case strings.HasPrefix(s, "1"):
+			kind, body = "1", s[1:]
+		case strings.HasPrefix(s, "3"):
+			kind, body = "3", s[1:]
+		default:
+			return "", "", "", "", false
+		}
+	case familySol:
+		kind, body = "sol", s
+	default:
+		return "", "", "", "", false
+	}
+	if len(body) < 8 {
+		return "", "", "", "", false
+	}
+	return kind, body[:4], body[len(body)-4:], body, true
+}
+
 // lookalike reports whether addresses a and b are distinct addresses that share
 // the same first 4 and last 4 characters after the chain prefix (0x for EVM,
 // T for TRON, bc1q/bc1p/1/3 stripped for BTC, full string for Solana; spec §5.5, P3.1).
 func lookalike(a, b string, fam chainFamily) bool {
-	a = strings.TrimSpace(a)
-	b = strings.TrimSpace(b)
-	switch fam {
-	case familyEVM:
-		a = strings.TrimPrefix(strings.ToLower(a), "0x")
-		b = strings.TrimPrefix(strings.ToLower(b), "0x")
-	case familyTron:
-		a = strings.TrimPrefix(a, "T")
-		b = strings.TrimPrefix(b, "T")
-	case familyBTC:
-		al, bl := strings.ToLower(a), strings.ToLower(b)
-		switch {
-		case strings.HasPrefix(al, "bc1q") && strings.HasPrefix(bl, "bc1q"):
-			a, b = al[4:], bl[4:]
-		case strings.HasPrefix(al, "bc1p") && strings.HasPrefix(bl, "bc1p"):
-			a, b = al[4:], bl[4:]
-		case strings.HasPrefix(a, "1") && strings.HasPrefix(b, "1"):
-			a, b = a[1:], b[1:]
-		case strings.HasPrefix(a, "3") && strings.HasPrefix(b, "3"):
-			a, b = a[1:], b[1:]
-		default:
-			return false
+	ka, f4a, l4a, bodyA, okA := lookalikeParts(a, fam)
+	kb, f4b, l4b, bodyB, okB := lookalikeParts(b, fam)
+	if !okA || !okB || ka != kb || bodyA == bodyB {
+		return false
+	}
+	return f4a == f4b && l4a == l4b
+}
+
+type lookalikeBucketKey struct {
+	kind   string
+	first4 string
+	last4  string
+}
+
+// lookalikeTrustIndex indexes trusted counterparties by (kind, first4, last4)
+// so lookalike lookups run in O(1) instead of scanning the entire trust set.
+type lookalikeTrustIndex struct {
+	fam     chainFamily
+	levels  map[string]trustLevel
+	buckets map[lookalikeBucketKey]map[string]trustLevel
+}
+
+func newLookalikeTrustIndex(fam chainFamily) *lookalikeTrustIndex {
+	return &lookalikeTrustIndex{
+		fam:     fam,
+		levels:  make(map[string]trustLevel),
+		buckets: make(map[lookalikeBucketKey]map[string]trustLevel),
+	}
+}
+
+func (idx *lookalikeTrustIndex) get(cp string) trustLevel {
+	return idx.levels[cp]
+}
+
+func (idx *lookalikeTrustIndex) set(cp string, lvl trustLevel) {
+	idx.levels[cp] = lvl
+	if lvl <= trustNone {
+		return
+	}
+	kind, f4, l4, body, ok := lookalikeParts(cp, idx.fam)
+	if !ok {
+		return
+	}
+	key := lookalikeBucketKey{kind: kind, first4: f4, last4: l4}
+	b := idx.buckets[key]
+	if b == nil {
+		b = make(map[string]trustLevel, 1)
+		idx.buckets[key] = b
+	}
+	b[body] = lvl
+}
+
+func (idx *lookalikeTrustIndex) hasLookalike(addr string, minLvl trustLevel) bool {
+	kind, f4, l4, body, ok := lookalikeParts(addr, idx.fam)
+	if !ok {
+		return false
+	}
+	b := idx.buckets[lookalikeBucketKey{kind: kind, first4: f4, last4: l4}]
+	for otherBody, lvl := range b {
+		if lvl >= minLvl && otherBody != body {
+			return true
 		}
-	case familySol:
-		// Full base58 address, case-sensitive.
-	default:
-		return false
 	}
-	if a == b || len(a) < 8 || len(b) < 8 {
-		return false
-	}
-	return a[:4] == b[:4] && a[len(a)-4:] == b[len(b)-4:]
+	return false
 }
 
 func canonFlagAddr(addr string, fam chainFamily) string {
@@ -176,23 +242,10 @@ func isDustAmount(amt, asset string) bool {
 	return okAmt && okThresh && rAmt.Sign() > 0 && rAmt.Cmp(rThresh) < 0
 }
 
-func hasLookalikeInTrust(cp string, trust map[string]trustLevel, fam chainFamily) bool {
-	for trustedAddr, lvl := range trust {
-		if lvl > trustNone && lookalike(cp, trustedAddr, fam) {
-			return true
-		}
-	}
-	return false
-}
-
-func hasHighTrustLookalike(cp string, trust map[string]trustLevel, fam chainFamily) bool {
-	for trustedAddr, lvl := range trust {
-		if lvl == trustHigh && lookalike(cp, trustedAddr, fam) {
-			return true
-		}
-	}
-	return false
-}
+const (
+	maxCoInputLookalikeScan = 16
+	riskPoolQueryChunkSize  = 500
+)
 
 func sameBlockTieRank(tx payTx, asset string) int {
 	isOfficial := tx.TokenTier == tierNative || tx.TokenTier == tierBridged
@@ -254,7 +307,7 @@ func applyFlags(txs []payTx, asset string, fam chainFamily) {
 		return txs[ia].TxHash < txs[ib].TxHash
 	})
 
-	trust := make(map[string]trustLevel)
+	trust := newLookalikeTrustIndex(fam)
 	tainted := make(map[string]bool)
 	knownPoisoners := make(map[string]bool)
 	for i := range txs {
@@ -298,27 +351,28 @@ func applyFlags(txs []payTx, asset string, fam chainFamily) {
 			flags = append(flags, "dust")
 		}
 
-		if cp != "" && trust[cp] != trustHigh {
+		if cp != "" && trust.get(cp) != trustHigh {
 			switch {
 			case tx.Direction == "out" && posAttempt:
-				if hasLookalikeInTrust(cp, trust, fam) {
+				if trust.hasLookalike(cp, trustLow) {
 					flags = append(flags, "sent_to_lookalike")
 					tainted[cp] = true
 				}
 			default:
-				if hasLookalikeInTrust(cp, trust, fam) {
+				if trust.hasLookalike(cp, trustLow) {
 					flags = append(flags, "lookalike")
 					tainted[cp] = true
 				}
 			}
 		}
-		if tx.Direction == "in" {
-			for _, rawIn := range tx.InputAddresses {
+		if tx.Direction == "in" && len(tx.InputAddresses) > 0 {
+			scanInputs := tx.InputAddresses[:min(len(tx.InputAddresses), maxCoInputLookalikeScan)]
+			for _, rawIn := range scanInputs {
 				inp := canonFlagAddr(rawIn, fam)
-				if inp == "" || inp == cp || trust[inp] == trustHigh {
+				if inp == "" || inp == cp || trust.get(inp) == trustHigh {
 					continue
 				}
-				if hasLookalikeInTrust(inp, trust, fam) {
+				if trust.hasLookalike(inp, trustLow) {
 					if !slices.Contains(flags, "lookalike") {
 						flags = append(flags, "lookalike")
 						tx.flaggedLookalike = rawIn
@@ -361,22 +415,16 @@ func applyFlags(txs []payTx, asset string, fam chainFamily) {
 
 		tx.Flags = flags
 
-		// Update trust set after evaluating flags for this row.
-		if isOfficial && !tx.Failed && posVal && !dustVal {
+		// Update trust set with the primary counterparty only (never secondary UTXO co-inputs).
+		if isOfficial && !tx.Failed && posVal && !dustVal && cp != "" && !knownPoisoners[cp] {
 			switch tx.Direction {
 			case "in":
-				if cp != "" && !knownPoisoners[cp] && !tainted[cp] && trust[cp] < trustLow {
-					trust[cp] = trustLow
-				}
-				for _, rawIn := range tx.InputAddresses {
-					inp := canonFlagAddr(rawIn, fam)
-					if inp != "" && !knownPoisoners[inp] && !tainted[inp] && trust[inp] < trustLow {
-						trust[inp] = trustLow
-					}
+				if !tainted[cp] && trust.get(cp) < trustLow {
+					trust.set(cp, trustLow)
 				}
 			case "out":
-				if cp != "" && !knownPoisoners[cp] && !hasHighTrustLookalike(cp, trust, fam) {
-					trust[cp] = trustHigh
+				if !trust.hasLookalike(cp, trustHigh) {
+					trust.set(cp, trustHigh)
 					delete(tainted, cp)
 				}
 			}
@@ -528,9 +576,16 @@ func applyLocalHits(ctx context.Context, store *riskStore, network string, txs [
 	if len(addrs) == 0 {
 		return nil
 	}
-	pool, err := store.riskPoolForAddresses(ctx, network, addrs)
-	if err != nil {
-		return errors.New("unavailable")
+	pool := riskPool{}
+	for start := 0; start < len(addrs); start += riskPoolQueryChunkSize {
+		chunk := addrs[start:min(start+riskPoolQueryChunkSize, len(addrs))]
+		part, err := store.riskPoolForAddresses(ctx, network, chunk)
+		if err != nil {
+			return errors.New("unavailable")
+		}
+		for k, v := range part {
+			pool[k] = v
+		}
 	}
 	for i := range txs {
 		candidates := make([]string, 0, 1+len(txs[i].InputAddresses))
