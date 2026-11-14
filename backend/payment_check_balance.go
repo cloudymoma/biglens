@@ -56,30 +56,31 @@ func parseHexBigInt(s string) (*big.Int, bool) {
 	return n, true
 }
 
-func fetchEVMBalanceTagOnce(ctx context.Context, rpcURL, contract, addr, tag string) (*big.Int, string) {
-	var reqPayload map[string]any
+func evmBalanceRPCItem(id int, contract, addr, tag string) map[string]any {
 	if contract == "" {
-		reqPayload = map[string]any{
+		return map[string]any{
 			"jsonrpc": "2.0",
-			"id":      1,
+			"id":      id,
 			"method":  "eth_getBalance",
 			"params":  []any{addr, tag},
 		}
-	} else {
-		reqPayload = map[string]any{
-			"jsonrpc": "2.0",
-			"id":      1,
-			"method":  "eth_call",
-			"params": []any{
-				map[string]string{
-					"to":   contract,
-					"data": "0x70a08231" + pad32EVMAddr(addr),
-				},
-				tag,
-			},
-		}
 	}
-	body, err := json.Marshal(reqPayload)
+	return map[string]any{
+		"jsonrpc": "2.0",
+		"id":      id,
+		"method":  "eth_call",
+		"params": []any{
+			map[string]string{
+				"to":   contract,
+				"data": "0x70a08231" + pad32EVMAddr(addr),
+			},
+			tag,
+		},
+	}
+}
+
+func fetchEVMBalanceTagOnce(ctx context.Context, rpcURL, contract, addr, tag string) (*big.Int, string) {
+	body, err := json.Marshal(evmBalanceRPCItem(1, contract, addr, tag))
 	if err != nil {
 		return nil, "bad_request"
 	}
@@ -120,9 +121,90 @@ func fetchEVMBalanceTagOnce(ctx context.Context, rpcURL, contract, addr, tag str
 	return n, ""
 }
 
-func fetchEVMBalanceTagWithFailover(ctx context.Context, rpcs []string, contract, addr, tag string) (*big.Int, string) {
+// fetchEVMBalanceTripletOnce sends a single 3-item JSON-RPC batch
+// ([latest, safe, finalized]) to rpcURL so all three block-tag reads are served
+// in one round-trip on the same node. If rpcURL explicitly rejects JSON-RPC
+// batch arrays (e.g. -32600 Invalid Request), it falls back to three tag calls
+// pinned to that same rpcURL; any tag failure fails the entire triplet.
+func fetchEVMBalanceTripletOnce(ctx context.Context, rpcURL, contract, addr string) ([3]*big.Int, string) {
+	tags := [3]string{"latest", "safe", "finalized"}
+	batchReq := []map[string]any{
+		evmBalanceRPCItem(1, contract, addr, tags[0]),
+		evmBalanceRPCItem(2, contract, addr, tags[1]),
+		evmBalanceRPCItem(3, contract, addr, tags[2]),
+	}
+	body, err := json.Marshal(batchReq)
+	if err != nil {
+		return [3]*big.Int{}, "bad_request"
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, rpcURL, bytes.NewReader(body))
+	if err != nil {
+		return [3]*big.Int{}, "bad_request"
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("User-Agent", evmUserAgent)
+	resp, err := riskHTTPClient.Do(req)
+	if err != nil {
+		return [3]*big.Int{}, upstreamErrCode(err)
+	}
+	raw, readErr := readCapped(resp.Body, riskMaxBody)
+	resp.Body.Close()
+	if resp.StatusCode == http.StatusTooManyRequests {
+		return [3]*big.Int{}, "rate_limited"
+	}
+	trimmed := bytes.TrimSpace(raw)
+	batchRejected := (resp.StatusCode == http.StatusOK && (len(trimmed) == 0 || trimmed[0] != '[')) ||
+		(resp.StatusCode == http.StatusBadRequest && (bytes.Contains(bytes.ToLower(trimmed), []byte("batch")) || bytes.Contains(trimmed, []byte("-32600"))))
+	if batchRejected {
+		var vals [3]*big.Int
+		for i, tag := range tags {
+			v, c := fetchEVMBalanceTagOnce(ctx, rpcURL, contract, addr, tag)
+			if c != "" {
+				return [3]*big.Int{}, c
+			}
+			vals[i] = v
+		}
+		return vals, ""
+	}
+	if resp.StatusCode != http.StatusOK {
+		return [3]*big.Int{}, fmt.Sprintf("upstream_http_%d", resp.StatusCode)
+	}
+	if readErr != nil {
+		return [3]*big.Int{}, "bad_response"
+	}
+	var batchResp []struct {
+		ID     int     `json:"id"`
+		Result *string `json:"result"`
+		Error  *struct {
+			Code int `json:"code"`
+		} `json:"error"`
+	}
+	if err := json.Unmarshal(trimmed, &batchResp); err != nil || len(batchResp) != 3 {
+		return [3]*big.Int{}, "bad_response"
+	}
+	var vals [3]*big.Int
+	var seen [3]bool
+	for _, item := range batchResp {
+		if item.ID < 1 || item.ID > 3 || seen[item.ID-1] || item.Error != nil || item.Result == nil {
+			return [3]*big.Int{}, "bad_response"
+		}
+		n, ok := parseHexBigInt(*item.Result)
+		if !ok {
+			return [3]*big.Int{}, "bad_response"
+		}
+		idx := item.ID - 1
+		vals[idx] = n
+		seen[idx] = true
+	}
+	if !seen[0] || !seen[1] || !seen[2] {
+		return [3]*big.Int{}, "bad_response"
+	}
+	return vals, ""
+}
+
+func fetchEVMBalanceTripletWithFailover(ctx context.Context, rpcs []string, contract, addr string) ([3]*big.Int, string) {
 	if len(rpcs) == 0 {
-		return nil, "not_configured"
+		return [3]*big.Int{}, "not_configured"
 	}
 	deadline := time.Now().Add(payUpstreamTimeout)
 	if d, ok := ctx.Deadline(); ok && d.Before(deadline) {
@@ -132,23 +214,23 @@ func fetchEVMBalanceTagWithFailover(ctx context.Context, rpcs []string, contract
 	for i, u := range rpcs {
 		rem := time.Until(deadline)
 		if rem <= 0 {
-			return nil, "timeout"
+			return [3]*big.Int{}, "timeout"
 		}
 		tryCtx, cancel := context.WithTimeout(ctx, rem/time.Duration(len(rpcs)-i))
-		val, code := fetchEVMBalanceTagOnce(tryCtx, u, contract, addr, tag)
+		vals, code := fetchEVMBalanceTripletOnce(tryCtx, u, contract, addr)
 		cancel()
 		if code == "" {
-			return val, ""
+			return vals, ""
 		}
 		lastCode = code
 	}
-	return nil, lastCode
+	return [3]*big.Int{}, lastCode
 }
 
 // fetchEVMBalances queries finalized, safe, and latest balances for all
 // registry contracts of asset on network (or native ETH when asset == "ETH").
-// Concurrency is bounded to 4 and each call fails over across rpcs in order.
-// Failures degrade per row so a broken bridged token never hides the native row.
+// Each row sends one 3-tag JSON-RPC batch and fails over the entire triplet
+// across rpcs so deltas are never computed across different RPC endpoints.
 func fetchEVMBalances(ctx context.Context, rpcs []string, asset, network, addr string) []payBalanceRow {
 	type targetSpec struct {
 		label    string
@@ -173,23 +255,20 @@ func fetchEVMBalances(ctx context.Context, rpcs []string, asset, network, addr s
 		return nil
 	}
 
-	tags := [3]string{"latest", "safe", "finalized"}
 	vals := make([][3]*big.Int, len(specs))
-	codes := make([][3]string, len(specs))
+	codes := make([]string, len(specs))
 
 	var g errgroup.Group
 	g.SetLimit(4)
 	for rowIdx, sp := range specs {
-		for tagIdx, tag := range tags {
-			rIdx, tIdx := rowIdx, tagIdx
-			contract, tagStr := sp.contract, tag
-			g.Go(func() error {
-				v, c := fetchEVMBalanceTagWithFailover(ctx, rpcs, contract, addr, tagStr)
-				vals[rIdx][tIdx] = v
-				codes[rIdx][tIdx] = c
-				return nil
-			})
-		}
+		rIdx := rowIdx
+		contract := sp.contract
+		g.Go(func() error {
+			v, c := fetchEVMBalanceTripletWithFailover(ctx, rpcs, contract, addr)
+			vals[rIdx] = v
+			codes[rIdx] = c
+			return nil
+		})
 	}
 	_ = g.Wait()
 
@@ -200,15 +279,8 @@ func fetchEVMBalances(ctx context.Context, rpcs []string, asset, network, addr s
 			Contract: sp.contract,
 			Tier:     sp.tier,
 		}
-		var errCode string
-		for _, c := range codes[i] {
-			if c != "" {
-				errCode = c
-				break
-			}
-		}
-		if errCode != "" {
-			row.Error = errCode
+		if codes[i] != "" {
+			row.Error = codes[i]
 			rows[i] = row
 			continue
 		}

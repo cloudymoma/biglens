@@ -15,46 +15,70 @@ func uintHex32(v uint64) string {
 	return "0x" + abiWord(int(v))
 }
 
+type testRPCReq struct {
+	ID     int               `json:"id"`
+	Method string            `json:"method"`
+	Params []json.RawMessage `json:"params"`
+}
+
+func serveJSONRPCBatchOrSingle(w http.ResponseWriter, r *http.Request, handle func(req testRPCReq) string) {
+	b, _ := io.ReadAll(r.Body)
+	trimmed := strings.TrimSpace(string(b))
+	if strings.HasPrefix(trimmed, "[") {
+		var batch []testRPCReq
+		_ = json.Unmarshal(b, &batch)
+		parts := make([]string, 0, len(batch))
+		for _, req := range batch {
+			parts = append(parts, handle(req))
+		}
+		w.Write([]byte("[" + strings.Join(parts, ",") + "]"))
+		return
+	}
+	var req testRPCReq
+	_ = json.Unmarshal(b, &req)
+	w.Write([]byte(handle(req)))
+}
+
 func TestFetchEVMBalancesThreeTags(t *testing.T) {
 	const userAddr = "0x1111111111111111111111111111111111111111"
 	rpc := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		var req struct {
-			Method string            `json:"method"`
-			Params []json.RawMessage `json:"params"`
-		}
-		b, _ := io.ReadAll(r.Body)
-		_ = json.Unmarshal(b, &req)
-		var tag string
-		_ = json.Unmarshal(req.Params[len(req.Params)-1], &tag)
-
-		switch req.Method {
-		case "eth_call":
-			var callObj struct {
-				To   string `json:"to"`
-				Data string `json:"data"`
+		serveJSONRPCBatchOrSingle(w, r, func(req testRPCReq) string {
+			var tag string
+			if len(req.Params) > 0 {
+				_ = json.Unmarshal(req.Params[len(req.Params)-1], &tag)
 			}
-			_ = json.Unmarshal(req.Params[0], &callObj)
-			if !strings.HasPrefix(callObj.Data, "0x70a08231") {
-				t.Errorf("unexpected calldata %q", callObj.Data)
+			idStr := "1"
+			if req.ID > 0 {
+				idStr = string(rune('0' + req.ID))
 			}
-			// finalized = 100 USDT, safe = 150 USDT (+50), latest = 120 USDT (-30 from safe: pending outgoing).
-			switch tag {
-			case "finalized":
-				w.Write([]byte(`{"jsonrpc":"2.0","id":1,"result":"` + uintHex32(100_000_000) + `"}`))
-			case "safe":
-				w.Write([]byte(`{"jsonrpc":"2.0","id":1,"result":"` + uintHex32(150_000_000) + `"}`))
-			case "latest":
-				w.Write([]byte(`{"jsonrpc":"2.0","id":1,"result":"` + uintHex32(120_000_000) + `"}`))
+			switch req.Method {
+			case "eth_call":
+				var callObj struct {
+					To   string `json:"to"`
+					Data string `json:"data"`
+				}
+				_ = json.Unmarshal(req.Params[0], &callObj)
+				if !strings.HasPrefix(callObj.Data, "0x70a08231") {
+					t.Errorf("unexpected calldata %q", callObj.Data)
+				}
+				switch tag {
+				case "finalized":
+					return `{"jsonrpc":"2.0","id":` + idStr + `,"result":"` + uintHex32(100_000_000) + `"}`
+				case "safe":
+					return `{"jsonrpc":"2.0","id":` + idStr + `,"result":"` + uintHex32(150_000_000) + `"}`
+				case "latest":
+					return `{"jsonrpc":"2.0","id":` + idStr + `,"result":"` + uintHex32(120_000_000) + `"}`
+				}
+			case "eth_getBalance":
+				switch tag {
+				case "finalized", "safe":
+					return `{"jsonrpc":"2.0","id":` + idStr + `,"result":"0x1bc16d674ec80000"}`
+				case "latest":
+					return `{"jsonrpc":"2.0","id":` + idStr + `,"result":"0x22b1c8c1227a0000"}`
+				}
 			}
-		case "eth_getBalance":
-			// finalized = 2 ETH, safe = 2 ETH (0), latest = 2.5 ETH (+0.5).
-			switch tag {
-			case "finalized", "safe":
-				w.Write([]byte(`{"jsonrpc":"2.0","id":1,"result":"0x1bc16d674ec80000"}`)) // 2e18
-			case "latest":
-				w.Write([]byte(`{"jsonrpc":"2.0","id":1,"result":"0x22b1c8c1227a0000"}`)) // 2.5e18
-			}
-		}
+			return `{"jsonrpc":"2.0","id":` + idStr + `,"result":"0x0"}`
+		})
 	}))
 	defer rpc.Close()
 
@@ -82,12 +106,13 @@ func TestFetchEVMBalancesThreeTags(t *testing.T) {
 func TestFetchEVMBalancesBridgedRow(t *testing.T) {
 	const userAddr = "0x1111111111111111111111111111111111111111"
 	rpc := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		b, _ := io.ReadAll(r.Body)
-		if strings.Contains(strings.ToLower(string(b)), "0x01bff41798a0bcf287b996046ca68b395dbc1071") {
-			w.Write([]byte(`{"jsonrpc":"2.0","id":1,"result":"` + uintHex32(25_000_000) + `"}`))
-			return
-		}
-		w.Write([]byte(`{"jsonrpc":"2.0","id":1,"result":"` + uintHex32(10_500_000) + `"}`))
+		serveJSONRPCBatchOrSingle(w, r, func(req testRPCReq) string {
+			idStr := string(rune('0' + max(1, req.ID)))
+			if strings.Contains(strings.ToLower(string(req.Params[0])), "0x01bff41798a0bcf287b996046ca68b395dbc1071") {
+				return `{"jsonrpc":"2.0","id":` + idStr + `,"result":"` + uintHex32(25_000_000) + `"}`
+			}
+			return `{"jsonrpc":"2.0","id":` + idStr + `,"result":"` + uintHex32(10_500_000) + `"}`
+		})
 	}))
 	defer rpc.Close()
 
@@ -106,13 +131,13 @@ func TestFetchEVMBalancesBridgedRow(t *testing.T) {
 func TestFetchEVMBalancesBridgedFailureKeepsNativeRow(t *testing.T) {
 	const userAddr = "0x1111111111111111111111111111111111111111"
 	rpc := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		b, _ := io.ReadAll(r.Body)
-		// Bridged USDC.e on Arbitrum returns empty 0x (bad_response), while native USDC succeeds.
-		if strings.Contains(strings.ToLower(string(b)), "0xff970a61a04b1ca14834a43f5de4533ebddb5cc8") {
-			w.Write([]byte(`{"jsonrpc":"2.0","id":1,"result":"0x"}`))
-			return
-		}
-		w.Write([]byte(`{"jsonrpc":"2.0","id":1,"result":"` + uintHex32(80_000_000) + `"}`))
+		serveJSONRPCBatchOrSingle(w, r, func(req testRPCReq) string {
+			idStr := string(rune('0' + max(1, req.ID)))
+			if strings.Contains(strings.ToLower(string(req.Params[0])), "0xff970a61a04b1ca14834a43f5de4533ebddb5cc8") {
+				return `{"jsonrpc":"2.0","id":` + idStr + `,"result":"0x"}`
+			}
+			return `{"jsonrpc":"2.0","id":` + idStr + `,"result":"` + uintHex32(80_000_000) + `"}`
+		})
 	}))
 	defer rpc.Close()
 
@@ -138,6 +163,11 @@ func TestFetchEVMBalancesRPCFailover(t *testing.T) {
 	defer badRPC.Close()
 
 	goodRPC := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		if strings.HasPrefix(strings.TrimSpace(string(b)), "[") {
+			w.Write([]byte(`[{"jsonrpc":"2.0","id":1,"result":"` + uintHex32(42_000_000) + `"},{"jsonrpc":"2.0","id":2,"result":"` + uintHex32(42_000_000) + `"},{"jsonrpc":"2.0","id":3,"result":"` + uintHex32(42_000_000) + `"}]`))
+			return
+		}
 		w.Write([]byte(`{"jsonrpc":"2.0","id":1,"result":"` + uintHex32(42_000_000) + `"}`))
 	}))
 	defer goodRPC.Close()
@@ -146,9 +176,155 @@ func TestFetchEVMBalancesRPCFailover(t *testing.T) {
 	if len(rows) != 1 || rows[0].Error != "" || rows[0].Finalized != "42" {
 		t.Fatalf("failover rows = %+v, want Finalized=42 without error", rows)
 	}
-	if badCalls.Load() < 3 {
-		t.Errorf("badRPC calls = %d, want >= 3", badCalls.Load())
+	if badCalls.Load() != 1 {
+		t.Errorf("badRPC HTTP calls = %d, want 1 (single batched triplet POST per row)", badCalls.Load())
 	}
+}
+
+func TestFetchEVMBalancesBatchedTripletAndWholeRowFailover(t *testing.T) {
+	const userAddr = "0x1111111111111111111111111111111111111111"
+
+	t.Run("single_batch_post_per_row_out_of_order_ids", func(t *testing.T) {
+		var httpPosts atomic.Int32
+		rpc := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			httpPosts.Add(1)
+			b, _ := io.ReadAll(r.Body)
+			var batch []struct {
+				ID     int               `json:"id"`
+				Method string            `json:"method"`
+				Params []json.RawMessage `json:"params"`
+			}
+			if err := json.Unmarshal(b, &batch); err != nil || len(batch) != 3 {
+				t.Errorf("expected 3-item JSON-RPC batch array, got %s (err=%v)", string(b), err)
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			type respItem struct {
+				JSONRPC string `json:"jsonrpc"`
+				ID      int    `json:"id"`
+				Result  string `json:"result"`
+			}
+			// Return batch responses in reverse order to verify ID matching (JSON-RPC 2.0 §6).
+			out := make([]respItem, 0, 3)
+			for i := len(batch) - 1; i >= 0; i-- {
+				var tag string
+				_ = json.Unmarshal(batch[i].Params[len(batch[i].Params)-1], &tag)
+				var hexVal string
+				switch tag {
+				case "finalized":
+					hexVal = uintHex32(100_000_000)
+				case "safe":
+					hexVal = uintHex32(150_000_000)
+				case "latest":
+					hexVal = uintHex32(120_000_000)
+				}
+				out = append(out, respItem{JSONRPC: "2.0", ID: batch[i].ID, Result: hexVal})
+			}
+			_ = json.NewEncoder(w).Encode(out)
+		}))
+		defer rpc.Close()
+
+		rows := fetchEVMBalances(context.Background(), []string{rpc.URL}, "USDT", "eth", userAddr)
+		if httpPosts.Load() != 1 {
+			t.Fatalf("HTTP POSTs for 1 row = %d, want 1", httpPosts.Load())
+		}
+		if len(rows) != 1 || rows[0].Error != "" || rows[0].Finalized != "100" || rows[0].SafeDelta != "+50" || rows[0].LatestDelta != "-30" {
+			t.Fatalf("row = %+v, want Finalized=100 SafeDelta=+50 LatestDelta=-30", rows)
+		}
+	})
+
+	t.Run("partial_tag_failure_fails_over_whole_row_to_second_rpc", func(t *testing.T) {
+		// rpc1 has stale/skewed numbers (999 USDT) and fails ONLY "safe";
+		// rpc2 has coherent numbers (finalized=40, safe=50, latest=55).
+		// Whole-row failover must discard rpc1's 999 completely so LatestDelta is +5 (55-50), never +949 (999-50)!
+		rpc1 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			b, _ := io.ReadAll(r.Body)
+			var batch []struct {
+				ID     int               `json:"id"`
+				Params []json.RawMessage `json:"params"`
+			}
+			if err := json.Unmarshal(b, &batch); err != nil {
+				w.WriteHeader(http.StatusBadGateway)
+				return
+			}
+			var parts []string
+			for _, item := range batch {
+				var tag string
+				_ = json.Unmarshal(item.Params[len(item.Params)-1], &tag)
+				if tag == "safe" {
+					parts = append(parts, `{"jsonrpc":"2.0","id":`+string(rune('0'+item.ID))+`,"error":{"code":-32000,"message":"safe block unavailable"}}`)
+				} else {
+					parts = append(parts, `{"jsonrpc":"2.0","id":`+string(rune('0'+item.ID))+`,"result":"`+uintHex32(999_000_000)+`"}`)
+				}
+			}
+			w.Write([]byte("[" + strings.Join(parts, ",") + "]"))
+		}))
+		defer rpc1.Close()
+
+		rpc2 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			b, _ := io.ReadAll(r.Body)
+			var batch []struct {
+				ID     int               `json:"id"`
+				Params []json.RawMessage `json:"params"`
+			}
+			if err := json.Unmarshal(b, &batch); err != nil {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			var parts []string
+			for _, item := range batch {
+				var tag string
+				_ = json.Unmarshal(item.Params[len(item.Params)-1], &tag)
+				var v uint64
+				switch tag {
+				case "finalized":
+					v = 40_000_000
+				case "safe":
+					v = 50_000_000
+				case "latest":
+					v = 55_000_000
+				}
+				parts = append(parts, `{"jsonrpc":"2.0","id":`+string(rune('0'+item.ID))+`,"result":"`+uintHex32(v)+`"}`)
+			}
+			w.Write([]byte("[" + strings.Join(parts, ",") + "]"))
+		}))
+		defer rpc2.Close()
+
+		rows := fetchEVMBalances(context.Background(), []string{rpc1.URL, rpc2.URL}, "USDT", "eth", userAddr)
+		if len(rows) != 1 || rows[0].Error != "" || rows[0].Finalized != "40" || rows[0].SafeDelta != "+10" || rows[0].LatestDelta != "+5" {
+			t.Fatalf("whole-row failover row = %+v, want Finalized=40 SafeDelta=+10 LatestDelta=+5 (never mixing rpc1 and rpc2)", rows)
+		}
+	})
+
+	t.Run("same_endpoint_fallback_when_gateway_disables_batch_jsonrpc", func(t *testing.T) {
+		rpc := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			b, _ := io.ReadAll(r.Body)
+			if strings.HasPrefix(strings.TrimSpace(string(b)), "[") {
+				w.Write([]byte(`{"jsonrpc":"2.0","id":null,"error":{"code":-32600,"message":"batch requests disabled"}}`))
+				return
+			}
+			var req struct {
+				Params []json.RawMessage `json:"params"`
+			}
+			_ = json.Unmarshal(b, &req)
+			var tag string
+			_ = json.Unmarshal(req.Params[len(req.Params)-1], &tag)
+			switch tag {
+			case "finalized":
+				w.Write([]byte(`{"jsonrpc":"2.0","id":1,"result":"` + uintHex32(70_000_000) + `"}`))
+			case "safe":
+				w.Write([]byte(`{"jsonrpc":"2.0","id":1,"result":"` + uintHex32(75_000_000) + `"}`))
+			case "latest":
+				w.Write([]byte(`{"jsonrpc":"2.0","id":1,"result":"` + uintHex32(80_000_000) + `"}`))
+			}
+		}))
+		defer rpc.Close()
+
+		rows := fetchEVMBalances(context.Background(), []string{rpc.URL}, "USDC", "base", userAddr)
+		if len(rows) != 1 || rows[0].Error != "" || rows[0].Finalized != "70" || rows[0].SafeDelta != "+5" || rows[0].LatestDelta != "+5" {
+			t.Fatalf("non-batch gateway fallback row = %+v, want Finalized=70 SafeDelta=+5 LatestDelta=+5", rows)
+		}
+	})
 }
 
 func TestFetchTronBalancesInactiveAccount(t *testing.T) {
