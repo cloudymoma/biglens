@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math/big"
 	"net/url"
 	"strings"
 	"sync"
@@ -198,41 +199,7 @@ func checkIssuerFreeze(ctx context.Context, chain, addr, assetFilter string, rpc
 		if states, ok := checkSolanaFreezeAllAccounts(ctx, rpcs, addr, toks); ok {
 			return states, ""
 		}
-		atas := make([]string, len(toks))
-		for i, tok := range toks {
-			ata, err := deriveSolanaATA(addr, tok.Contract)
-			if err != nil {
-				return nil, "bad_request"
-			}
-			atas[i] = ata
-		}
-		res, c := solanaRPCFailover(ctx, rpcs, "getMultipleAccounts", atas, map[string]string{
-			"encoding":   "jsonParsed",
-			"commitment": "confirmed",
-		})
-		if c != "" {
-			return nil, c
-		}
-		var parsed struct {
-			Value []*struct {
-				Data struct {
-					Parsed struct {
-						Info struct {
-							State string `json:"state"`
-						} `json:"info"`
-					} `json:"parsed"`
-				} `json:"data"`
-			} `json:"value"`
-		}
-		if err := json.Unmarshal(res, &parsed); err != nil || len(parsed.Value) != len(toks) {
-			return nil, "bad_response"
-		}
-		states := make([]issuerFreezeState, len(toks))
-		for i, tok := range toks {
-			frozen := parsed.Value[i] != nil && parsed.Value[i].Data.Parsed.Info.State == "frozen"
-			states[i] = issuerFreezeState{Token: tok.Label, Contract: tok.Contract, Frozen: frozen}
-		}
-		return states, ""
+		return checkIssuerFreezeCanonicalSolana(ctx, rpcs, addr, toks)
 
 	default:
 		return nil, ""
@@ -273,9 +240,24 @@ func issuerFreezeClues(chain string, live []issuerFreezeState, localStates []sta
 	return out
 }
 
+type solanaOwnedAccount struct {
+	Pubkey          string
+	State           string
+	Owner           string
+	Delegate        string
+	DelegatedAmount *big.Int
+	HasDelegatedAmt bool
+	ConfirmedAmount *big.Int
+}
+
 // checkSolanaFreezeAllAccounts reports a token as frozen when any of addr's
 // token accounts for its mint is frozen. ok is false when any lookup failed.
 func checkSolanaFreezeAllAccounts(ctx context.Context, rpcs []string, addr string, toks []registryToken) ([]issuerFreezeState, bool) {
+	states, _, ok := fetchSolanaOwnedAccountsByMint(ctx, rpcs, addr, toks)
+	return states, ok
+}
+
+func fetchSolanaOwnedAccountsByMint(ctx context.Context, rpcs []string, addr string, toks []registryToken) ([]issuerFreezeState, [][]solanaOwnedAccount, bool) {
 	budget := riskSourceTimeout / 2
 	if d, has := ctx.Deadline(); has {
 		budget = time.Until(d) / 2
@@ -284,6 +266,7 @@ func checkSolanaFreezeAllAccounts(ctx context.Context, rpcs []string, addr strin
 	defer cancel()
 
 	states := make([]issuerFreezeState, len(toks))
+	byTok := make([][]solanaOwnedAccount, len(toks))
 	oks := make([]bool, len(toks))
 	var wg sync.WaitGroup
 	for i, tok := range toks {
@@ -298,11 +281,20 @@ func checkSolanaFreezeAllAccounts(ctx context.Context, rpcs []string, addr strin
 			}
 			var parsed struct {
 				Value []struct {
+					Pubkey  string `json:"pubkey"`
 					Account struct {
 						Data struct {
 							Parsed struct {
 								Info struct {
-									State string `json:"state"`
+									State           string `json:"state"`
+									Owner           string `json:"owner"`
+									Delegate        string `json:"delegate"`
+									DelegatedAmount *struct {
+										Amount string `json:"amount"`
+									} `json:"delegatedAmount"`
+									TokenAmount struct {
+										Amount string `json:"amount"`
+									} `json:"tokenAmount"`
 								} `json:"info"`
 							} `json:"parsed"`
 						} `json:"data"`
@@ -313,20 +305,190 @@ func checkSolanaFreezeAllAccounts(ctx context.Context, rpcs []string, addr strin
 				return
 			}
 			frozen := false
+			accts := make([]solanaOwnedAccount, 0, len(parsed.Value))
 			for _, v := range parsed.Value {
-				if v.Account.Data.Parsed.Info.State == "frozen" {
+				info := v.Account.Data.Parsed.Info
+				if info.State == "frozen" {
 					frozen = true
 				}
+				item := solanaOwnedAccount{
+					Pubkey:   strings.TrimSpace(v.Pubkey),
+					State:    info.State,
+					Owner:    displayContractName(info.Owner),
+					Delegate: displayContractName(info.Delegate),
+				}
+				if info.DelegatedAmount != nil {
+					item.HasDelegatedAmt = true
+					if dn, ok := new(big.Int).SetString(strings.TrimSpace(info.DelegatedAmount.Amount), 10); ok {
+						item.DelegatedAmount = dn
+					}
+				}
+				if cn, ok := new(big.Int).SetString(strings.TrimSpace(info.TokenAmount.Amount), 10); ok {
+					item.ConfirmedAmount = cn
+				}
+				accts = append(accts, item)
 			}
 			states[i] = issuerFreezeState{Token: tok.Label, Contract: tok.Contract, Frozen: frozen}
+			byTok[i] = accts
 			oks[i] = true
 		}(i, tok)
 	}
 	wg.Wait()
 	for _, ok := range oks {
 		if !ok {
-			return nil, false
+			return nil, nil, false
 		}
 	}
-	return states, true
+	return states, byTok, true
+}
+
+// checkSolanaFreezeAndAuxAccounts shares one getTokenAccountsByOwner call per
+// mint on Solana Payment Check to compute live freeze states AND discover any
+// non-canonical SPL token accounts (balances + active delegate approvals).
+func checkSolanaFreezeAndAuxAccounts(
+	ctx context.Context,
+	rpcs []string,
+	addr, assetFilter string,
+) ([]issuerFreezeState, []payBalanceRow, []solanaATAAuth, string) {
+	var toks []registryToken
+	for _, t := range registryTokens {
+		if t.Network == "sol" && t.FreezeSel != "" && (assetFilter == "" || t.Asset == assetFilter) {
+			toks = append(toks, t)
+		}
+	}
+	if len(toks) == 0 {
+		return nil, nil, nil, ""
+	}
+	if len(rpcs) == 0 {
+		return nil, nil, nil, "unavailable"
+	}
+	fCtx, cancel := context.WithTimeout(ctx, riskSourceTimeout)
+	defer cancel()
+
+	states, byTok, ok := fetchSolanaOwnedAccountsByMint(fCtx, rpcs, addr, toks)
+	if !ok {
+		states, code := checkIssuerFreezeCanonicalSolana(fCtx, rpcs, addr, toks)
+		return states, nil, nil, code
+	}
+
+	var auxRows []payBalanceRow
+	var auxAuths []solanaATAAuth
+	for i, tok := range toks {
+		canonicalATA, err := deriveSolanaATA(addr, tok.Contract)
+		if err != nil {
+			continue
+		}
+		var auxPubkeys []string
+		auxConf := big.NewInt(0)
+		for _, acc := range byTok[i] {
+			if acc.Pubkey == "" || acc.Pubkey == canonicalATA {
+				continue
+			}
+			auxPubkeys = append(auxPubkeys, acc.Pubkey)
+			if acc.ConfirmedAmount != nil {
+				auxConf.Add(auxConf, acc.ConfirmedAmount)
+			}
+			if acc.Delegate != "" && acc.Delegate != addr {
+				auxAuths = append(auxAuths, solanaATAAuth{
+					Initialized:     true,
+					IsNonCanonical:  true,
+					Token:           tok.Label,
+					Decimals:        tok.Decimals,
+					ATA:             acc.Pubkey,
+					Owner:           acc.Owner,
+					Delegate:        acc.Delegate,
+					DelegatedAmount: acc.DelegatedAmount,
+					HasDelegatedAmt: acc.HasDelegatedAmt,
+				})
+			}
+		}
+		if len(auxPubkeys) == 0 {
+			continue
+		}
+		var (
+			auxFin, auxProc *big.Int
+			finCode, prCode string
+			wg              sync.WaitGroup
+		)
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			auxFin, finCode = fetchSolanaMultiAccountSum(fCtx, rpcs, auxPubkeys, "finalized")
+		}()
+		go func() {
+			defer wg.Done()
+			auxProc, prCode = fetchSolanaMultiAccountSum(fCtx, rpcs, auxPubkeys, "processed")
+		}()
+		wg.Wait()
+
+		auxContract := tok.Contract
+		if len(auxPubkeys) == 1 {
+			auxContract = auxPubkeys[0]
+		}
+		label := tok.Label + " (non-canonical)"
+		errCode := finCode
+		if errCode == "" {
+			errCode = prCode
+		}
+		if errCode != "" {
+			if auxConf.Sign() > 0 {
+				auxRows = append(auxRows, payBalanceRow{
+					Label:    label,
+					Contract: auxContract,
+					Tier:     tok.Tier,
+					Error:    errCode,
+				})
+			}
+			continue
+		}
+		if auxFin.Sign() > 0 || auxConf.Sign() > 0 || auxProc.Sign() > 0 {
+			auxRows = append(auxRows, payBalanceRow{
+				Label:       label,
+				Contract:    auxContract,
+				Tier:        tok.Tier,
+				Finalized:   formatUnits(auxFin, tok.Decimals),
+				SafeDelta:   formatSignedUnits(new(big.Int).Sub(auxConf, auxFin), tok.Decimals),
+				LatestDelta: formatSignedUnits(new(big.Int).Sub(auxProc, auxConf), tok.Decimals),
+			})
+		}
+	}
+	return states, auxRows, auxAuths, ""
+}
+
+func checkIssuerFreezeCanonicalSolana(ctx context.Context, rpcs []string, addr string, toks []registryToken) ([]issuerFreezeState, string) {
+	atas := make([]string, len(toks))
+	for i, tok := range toks {
+		ata, err := deriveSolanaATA(addr, tok.Contract)
+		if err != nil {
+			return nil, "bad_request"
+		}
+		atas[i] = ata
+	}
+	res, c := solanaRPCFailover(ctx, rpcs, "getMultipleAccounts", atas, map[string]string{
+		"encoding":   "jsonParsed",
+		"commitment": "confirmed",
+	})
+	if c != "" {
+		return nil, c
+	}
+	var parsed struct {
+		Value []*struct {
+			Data struct {
+				Parsed struct {
+					Info struct {
+						State string `json:"state"`
+					} `json:"info"`
+				} `json:"parsed"`
+			} `json:"data"`
+		} `json:"value"`
+	}
+	if err := json.Unmarshal(res, &parsed); err != nil || len(parsed.Value) != len(toks) {
+		return nil, "bad_response"
+	}
+	states := make([]issuerFreezeState, len(toks))
+	for i, tok := range toks {
+		frozen := parsed.Value[i] != nil && parsed.Value[i].Data.Parsed.Info.State == "frozen"
+		states[i] = issuerFreezeState{Token: tok.Label, Contract: tok.Contract, Frozen: frozen}
+	}
+	return states, ""
 }

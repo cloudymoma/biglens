@@ -2653,3 +2653,97 @@ func TestPaymentCheckLiveSolanaATAPrefersConfirmedOverProcessedRollback(t *testi
 		t.Fatalf("processed-only unconfirmed state fired Alerts = %+v, want none when confirmed commitment still has owner == solSelf", resp.Alerts)
 	}
 }
+
+func TestPaymentCheckLiveSolanaNonCanonicalTokenBalances(t *testing.T) {
+	const (
+		solSelf  = "depMwrdSqn5y9fDkdotP4iGxTdxSaEHVE6QjnbcEmjN"
+		auxAcct  = "4fYNw3dojWmQ4dXtSGE9epjRGy9pFSx62YypT7avPYvA"
+		solDel   = "9WzDXwBbmkg8ZTbNMqUxvQRAyrZzDsGYdLVL9zYtAWWM"
+		usdcMint = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v"
+	)
+	canonicalATA, err := deriveSolanaATA(solSelf, usdcMint)
+	if err != nil {
+		t.Fatalf("deriveSolanaATA: %v", err)
+	}
+	nowSec := time.Now().UTC().Unix()
+	var (
+		byOwnerCalls atomic.Int32
+		includeAux   atomic.Bool
+	)
+
+	solSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Method string            `json:"method"`
+			Params []json.RawMessage `json:"params"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		switch req.Method {
+		case "getSlot":
+			w.Write([]byte(`{"jsonrpc":"2.0","id":1,"result":454805000}`))
+		case "getBlockTime":
+			fmt.Fprintf(w, `{"jsonrpc":"2.0","id":1,"result":%d}`, nowSec)
+		case "getAccountInfo":
+			// Canonical ATA holds 50 USDC across all 3 commitments.
+			fmt.Fprintf(w, `{"jsonrpc":"2.0","id":1,"result":{"context":{"slot":454805000},"value":{"owner":"TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA","data":{"program":"spl-token","parsed":{"type":"account","info":{"owner":%q,"tokenAmount":{"amount":"50000000","decimals":6}}}}}}}`, solSelf)
+		case "getTokenAccountsByOwner":
+			byOwnerCalls.Add(1)
+			if !includeAux.Load() {
+				fmt.Fprintf(w, `{"jsonrpc":"2.0","id":1,"result":{"context":{"slot":454805000},"value":[
+					{"pubkey":%q,"account":{"data":{"program":"spl-token","parsed":{"type":"account","info":{"owner":%q,"state":"initialized","tokenAmount":{"amount":"50000000","decimals":6}}}}}}
+				]}}`, canonicalATA, solSelf)
+				return
+			}
+			// Canonical ATA (50 USDC) + non-canonical token account auxAcct (40 USDC confirmed, with 20 USDC delegate approval to solDel).
+			fmt.Fprintf(w, `{"jsonrpc":"2.0","id":1,"result":{"context":{"slot":454805000},"value":[
+				{"pubkey":%q,"account":{"data":{"program":"spl-token","parsed":{"type":"account","info":{"owner":%q,"state":"initialized","tokenAmount":{"amount":"50000000","decimals":6}}}}}},
+				{"pubkey":%q,"account":{"data":{"program":"spl-token","parsed":{"type":"account","info":{"owner":%q,"state":"initialized","delegate":%q,"delegatedAmount":{"amount":"20000000","decimals":6},"tokenAmount":{"amount":"40000000","decimals":6}}}}}}
+			]}}`, canonicalATA, solSelf, auxAcct, solSelf, solDel)
+		case "getMultipleAccounts":
+			var cfg map[string]string
+			_ = json.Unmarshal(req.Params[len(req.Params)-1], &cfg)
+			// auxAcct has 30 USDC finalized, 40 USDC confirmed (+10 safe), 35 USDC processed (-5 latest).
+			amt := "40000000"
+			switch cfg["commitment"] {
+			case "finalized":
+				amt = "30000000"
+			case "processed":
+				amt = "35000000"
+			}
+			fmt.Fprintf(w, `{"jsonrpc":"2.0","id":1,"result":{"context":{"slot":454805000},"value":[
+				{"data":{"program":"spl-token","parsed":{"type":"account","info":{"owner":%q,"state":"initialized","tokenAmount":{"amount":%q,"decimals":6}}}}}
+			]}}`, solSelf, amt)
+		case "getSignaturesForAddress":
+			w.Write([]byte(`{"jsonrpc":"2.0","id":1,"result":[]}`))
+		default:
+			w.WriteHeader(http.StatusBadRequest)
+		}
+	}))
+	defer solSrv.Close()
+
+	h := newTestPaymentAPIHandler(t, map[string][]string{"sol": {solSrv.URL}}, nil)
+	q := "asset=USDC&network=sol&address=" + solSelf
+
+	// 1. Canonical-only wallet: 1 balance row (50 USDC), 1 shared getTokenAccountsByOwner call.
+	r1 := payLive(t, h, q)
+	if byOwnerCalls.Load() != 1 {
+		t.Fatalf("getTokenAccountsByOwner calls = %d, want 1", byOwnerCalls.Load())
+	}
+	if len(r1.Balance) != 1 || r1.Balance[0].Finalized != "50" {
+		t.Fatalf("canonical-only Balance = %+v, want single 50 USDC row", r1.Balance)
+	}
+
+	// 2. Wallet with non-canonical token account: 2nd balance row surfaces 30 finalized / +10 safe / -5 latest, AND delegate alert fires!
+	includeAux.Store(true)
+	r2 := payLive(t, h, q)
+	if len(r2.Balance) != 2 {
+		t.Fatalf("Balance with non-canonical account = %+v, want 2 rows (canonical + non-canonical)", r2.Balance)
+	}
+	auxRow := r2.Balance[1]
+	if !strings.Contains(auxRow.Label, "non-canonical") || auxRow.Contract != auxAcct ||
+		auxRow.Finalized != "30" || auxRow.SafeDelta != "+10" || auxRow.LatestDelta != "-5" {
+		t.Fatalf("non-canonical Balance row = %+v, want Contract=%s Finalized=30 SafeDelta=+10 LatestDelta=-5", auxRow, auxAcct)
+	}
+	if !hasAlertCodeSev(r2.Alerts, "own_address_ata_delegate", "warning") {
+		t.Fatalf("Alerts = %+v, want warning own_address_ata_delegate from non-canonical account delegate", r2.Alerts)
+	}
+}

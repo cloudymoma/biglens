@@ -713,6 +713,7 @@ func fetchSolanaNativeBalanceOnce(ctx context.Context, rpcs []string, addr, comm
 
 type solanaATAAuth struct {
 	Initialized     bool
+	IsNonCanonical  bool
 	Token           string
 	Decimals        int
 	ATA             string
@@ -720,6 +721,54 @@ type solanaATAAuth struct {
 	Delegate        string
 	DelegatedAmount *big.Int
 	HasDelegatedAmt bool
+}
+
+// fetchSolanaMultiAccountSum sums SPL tokenAmount.amount across pubkeys at
+// commitment using chunked getMultipleAccounts calls (<= 100 keys per call).
+func fetchSolanaMultiAccountSum(ctx context.Context, rpcs, pubkeys []string, commitment string) (*big.Int, string) {
+	total := big.NewInt(0)
+	for start := 0; start < len(pubkeys); start += 100 {
+		chunk := pubkeys[start:min(start+100, len(pubkeys))]
+		res, code := solanaRPCFailover(ctx, rpcs, "getMultipleAccounts", chunk, map[string]any{
+			"encoding":   "jsonParsed",
+			"commitment": commitment,
+		})
+		if code != "" {
+			return nil, code
+		}
+		var out struct {
+			Value []*struct {
+				Owner string          `json:"owner"`
+				Data  json.RawMessage `json:"data"`
+			} `json:"value"`
+		}
+		if err := json.Unmarshal(res, &out); err != nil || len(out.Value) != len(chunk) {
+			return nil, "bad_response"
+		}
+		for _, v := range out.Value {
+			if v == nil || v.Owner == solanaSystemProgramID {
+				continue
+			}
+			var parsedData struct {
+				Parsed struct {
+					Info struct {
+						TokenAmount struct {
+							Amount string `json:"amount"`
+						} `json:"tokenAmount"`
+					} `json:"info"`
+				} `json:"parsed"`
+			}
+			if err := json.Unmarshal(v.Data, &parsedData); err != nil {
+				return nil, "bad_response"
+			}
+			n, ok := new(big.Int).SetString(strings.TrimSpace(parsedData.Parsed.Info.TokenAmount.Amount), 10)
+			if !ok {
+				return nil, "bad_response"
+			}
+			total.Add(total, n)
+		}
+	}
+	return total, ""
 }
 
 func fetchSolanaSPLAccountOnce(ctx context.Context, rpcs []string, ata, commitment string) (*big.Int, solanaATAAuth, string) {

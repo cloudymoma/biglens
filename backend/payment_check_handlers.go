@@ -523,11 +523,15 @@ func paySolanaATAAlerts(asset, addr string, auths []solanaATAAuth, delegateHits 
 		if !auth.Initialized {
 			continue
 		}
+		acctKind := "Canonical"
+		if auth.IsNonCanonical {
+			acctKind = "Non-canonical"
+		}
 		if auth.Owner != "" && auth.Owner != addr {
 			out = append(out, payAlert{
 				Severity: "critical",
 				Code:     "own_address_ata_owner",
-				Message:  fmt.Sprintf("Canonical %s token account (%s) is owned by %s instead of this wallet — incoming %s will be controlled by that address.", auth.Token, auth.ATA, auth.Owner, asset),
+				Message:  fmt.Sprintf("%s %s token account (%s) is owned by %s instead of this wallet — incoming %s will be controlled by that address.", acctKind, auth.Token, auth.ATA, auth.Owner, asset),
 				Address:  auth.Owner,
 			})
 		}
@@ -543,14 +547,14 @@ func paySolanaATAAlerts(asset, addr string, auths []solanaATAAuth, delegateHits 
 				out = append(out, payAlert{
 					Severity: "critical",
 					Code:     "own_address_ata_delegate",
-					Message:  fmt.Sprintf("Canonical %s token account (%s) has an active delegate approval (%s) to flagged address %s (%s) — incoming %s can be swept.", auth.Token, auth.ATA, allowance, auth.Delegate, formatListedSources(hits), asset),
+					Message:  fmt.Sprintf("%s %s token account (%s) has an active delegate approval (%s) to flagged address %s (%s) — incoming %s can be swept.", acctKind, auth.Token, auth.ATA, allowance, auth.Delegate, formatListedSources(hits), asset),
 					Address:  auth.Delegate,
 				})
 			} else {
 				out = append(out, payAlert{
 					Severity: "warning",
 					Code:     "own_address_ata_delegate",
-					Message:  fmt.Sprintf("Canonical %s token account (%s) has an active delegate approval (%s) to %s — that address can transfer up to the approved amount.", auth.Token, auth.ATA, allowance, auth.Delegate),
+					Message:  fmt.Sprintf("%s %s token account (%s) has an active delegate approval (%s) to %s — that address can transfer up to the approved amount.", acctKind, auth.Token, auth.ATA, allowance, auth.Delegate),
 					Address:  auth.Delegate,
 				})
 			}
@@ -595,27 +599,29 @@ func (h *APIHandler) PaymentCheckLive(w http.ResponseWriter, r *http.Request) {
 	heads, headsErr := h.getPayHeads(bgCtx, network)
 
 	var (
-		balanceRows     []payBalanceRow
-		unsettledTxs    []payTx
-		unsettledErr    error
-		recentTxs       []payTx
-		recentErr       error
-		histTxs         []payTx
-		histEntry       *cachedPayHistory
-		histCutoff      string
-		histTruncated   bool
-		hasHistCache    bool
-		histBgStale     bool
-		freezeStates    []issuerFreezeState
-		freezeErrCode   string
-		ownHits         []string
-		ownFreezeStates []stablecoinState
-		ownCode         evmCodeInfo
-		ownCodeErr      string
-		solATAAuths     []solanaATAAuth
-		tronPerms       tronAccountPerms
-		tronPermErr     string
-		localErr        error
+		balanceRows       []payBalanceRow
+		unsettledTxs      []payTx
+		unsettledErr      error
+		recentTxs         []payTx
+		recentErr         error
+		histTxs           []payTx
+		histEntry         *cachedPayHistory
+		histCutoff        string
+		histTruncated     bool
+		hasHistCache      bool
+		histBgStale       bool
+		freezeStates      []issuerFreezeState
+		freezeErrCode     string
+		ownHits           []string
+		ownFreezeStates   []stablecoinState
+		ownCode           evmCodeInfo
+		ownCodeErr        string
+		solATAAuths       []solanaATAAuth
+		solAuxBalanceRows []payBalanceRow
+		solAuxATAAuths    []solanaATAAuth
+		tronPerms         tronAccountPerms
+		tronPermErr       string
+		localErr          error
 	)
 
 	checkFreeze := hasAssetFreezeSupport(asset, network)
@@ -682,9 +688,13 @@ func (h *APIHandler) PaymentCheckLive(w http.ResponseWriter, r *http.Request) {
 		return nil
 	})
 
-	// 4. Own address issuer freeze check
+	// 4. Own address issuer freeze check (on Solana, also reuses getTokenAccountsByOwner for non-canonical token accounts)
 	if checkFreeze {
 		g.Go(func() error {
+			if network == "sol" {
+				freezeStates, solAuxBalanceRows, solAuxATAAuths, freezeErrCode = checkSolanaFreezeAndAuxAccounts(ctx, rpcs, addr, asset)
+				return nil
+			}
 			freezeStates, freezeErrCode = checkIssuerFreeze(ctx, network, addr, asset, rpcs)
 			return nil
 		})
@@ -739,6 +749,13 @@ func (h *APIHandler) PaymentCheckLive(w http.ResponseWriter, r *http.Request) {
 	})
 
 	_ = g.Wait()
+
+	if len(solAuxBalanceRows) > 0 {
+		balanceRows = append(balanceRows, solAuxBalanceRows...)
+	}
+	if len(solAuxATAAuths) > 0 {
+		solATAAuths = append(solATAAuths, solAuxATAAuths...)
+	}
 
 	var (
 		delegateBS        blockscoutAddressInfo
