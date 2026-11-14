@@ -201,3 +201,32 @@ test('PaymentLatestCard guards empty tx.counterparty, truncation copy is network
     'sent_to_lookalike flag description should cover failed/reverted outgoing attempts as well as succeeded transfers',
   );
 });
+
+test('Step 2 alerts, checksum_warning banner, and tron_permission source label are wired cleanly', () => {
+  const addrLabel = (payCheck as Record<string, unknown>).alertAddressLabel as
+    | ((code: string) => string)
+    | undefined;
+  assert.equal(typeof addrLabel, 'function', 'alertAddressLabel must be exported from paymentCheck.ts');
+  assert.equal(addrLabel!('own_address_eip7702'), 'contract');
+  assert.equal(addrLabel!('own_address_ata_owner'), 'owner');
+  assert.equal(addrLabel!('own_address_ata_delegate'), 'delegate');
+  assert.equal(addrLabel!('own_address_tron_permission'), 'signer');
+  assert.equal(addrLabel!('counterparty_listed'), 'counterparty');
+
+  assert.match(
+    payCheck.PAY_SOURCE_LABELS.tron_permission ?? '',
+    /TRON permission/i,
+    'PAY_SOURCE_LABELS must define human-readable label for tron_permission',
+  );
+
+  const tabSrc = readFileSync(tabUrl, 'utf8');
+  const liveSrc = readFileSync(livePanelsUrl, 'utf8');
+  assert.ok(
+    tabSrc.includes('checksum_warning') && liveSrc.includes('EIP-55'),
+    'PaymentCheckTab and PaymentLivePanels must render live.checksum_warning EIP-55 warning banner',
+  );
+  assert.ok(
+    liveSrc.includes('alertAddressLabel(a.code)'),
+    'PaymentAlertsBanner must use alertAddressLabel(a.code) instead of hardcoding "contract" on non-contract alerts',
+  );
+});

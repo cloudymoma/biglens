@@ -15,6 +15,7 @@ import { Panel } from './shared';
 import RiskResultView from './RiskResultView';
 import { RISK_BADGES, sourceState } from './addressRiskTools';
 import {
+  alertAddressLabel,
   computeTxConfirmations,
   FLAG_META,
   flagBadgeClass,
@@ -31,6 +32,18 @@ import {
   tierBadgeInfo,
 } from './paymentCheck';
 import { ChainIcon, TokenIcon } from './CryptoIcons';
+
+export function PaymentChecksumWarningBanner({ show }: { show?: boolean }) {
+  if (!show) return null;
+  return (
+    <div
+      role="status"
+      className="rounded-xl border border-orange-500/40 bg-orange-500/15 px-4 py-3 text-xs text-orange-100"
+    >
+      The address&apos;s upper/lower-case checksum (EIP-55) does not match — check it for typos. Results are for the lowercase address.
+    </div>
+  );
+}
 
 export function PaymentAlertsBanner({
   alerts,
@@ -54,7 +67,7 @@ export function PaymentAlertsBanner({
           : '';
         return (
           <div
-            key={`${a.code}-${a.tx_hash ?? idx}`}
+            key={`${a.code}-${a.tx_hash ?? a.address ?? idx}`}
             className={`rounded-xl border px-4 py-3 text-xs flex flex-wrap items-center justify-between gap-2 ${
               isCritical
                 ? 'border-red-500/40 bg-red-500/15 text-red-100'
@@ -81,7 +94,7 @@ export function PaymentAlertsBanner({
                 className="font-mono text-[11px] underline underline-offset-2 inline-flex items-center gap-1 opacity-90 hover:opacity-100"
                 title={a.address}
               >
-                contract {shortAddr(a.address)} <ExternalLink size={11} />
+                {alertAddressLabel(a.code)} {shortAddr(a.address)} <ExternalLink size={11} />
               </a>
             )}
             {a.tx_hash && (
@@ -542,7 +555,11 @@ export function PaymentSourcesFooter({
         {merged.map(s => (
           <span
             key={s.id}
-            className="rounded-md border border-zinc-800 px-2 py-0.5"
+            className={`rounded-md border px-2 py-0.5 ${
+              s.status === 'error'
+                ? 'border-amber-500/40 bg-amber-500/10 text-amber-300'
+                : 'border-zinc-800'
+            }`}
             title={s.hosts?.join(', ')}
           >
             {PAY_SOURCE_LABELS[s.id] ?? s.id} · {sourceState(s)}

@@ -1,5 +1,6 @@
 import type {
   AddressRiskSource,
+  PaymentAlert,
   PaymentAsset,
   PaymentFinalityLevel,
   PaymentHeads,
@@ -543,6 +544,23 @@ export function shortAddr(addr: string): string {
   return `${addr.slice(0, 6)}…${addr.slice(-4)}`;
 }
 
+export function alertAddressLabel(code: PaymentAlert['code'] | string): string {
+  switch (code) {
+    case 'own_address_eip7702':
+      return 'contract';
+    case 'own_address_ata_owner':
+      return 'owner';
+    case 'own_address_ata_delegate':
+      return 'delegate';
+    case 'own_address_tron_permission':
+      return 'signer';
+    case 'counterparty_listed':
+      return 'counterparty';
+    default:
+      return 'address';
+  }
+}
+
 export const PAY_SOURCE_LABELS: Record<string, string> = {
   rpc: 'Chain RPC',
   trongrid: 'TronGrid',
@@ -551,6 +569,7 @@ export const PAY_SOURCE_LABELS: Record<string, string> = {
   solana_rpc: 'Solana RPC',
   issuer_freeze: 'Issuer freeze (live)',
   eip7702: 'EIP-7702 delegation (live)',
+  tron_permission: 'TRON permissions (live)',
   local: 'Local lists (OFAC / MEW / freezes)',
 };
 

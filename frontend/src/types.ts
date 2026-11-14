@@ -2013,13 +2013,19 @@ export interface PaymentAlert {
   code:
     | 'own_address_frozen'
     | 'own_address_sanctioned'
+    | 'own_address_poisoner'
+    | 'own_address_flagged'
     | 'own_address_eip7702'
+    | 'own_address_ata_owner'
+    | 'own_address_ata_delegate'
+    | 'own_address_tron_permission'
     | 'counterfeit_received'
     | 'poisoning_received'
-    | 'sent_to_lookalike';
+    | 'sent_to_lookalike'
+    | 'counterparty_listed';
   message: string;
   tx_hash?: string;
-  address?: string; // contract the alert refers to (own_address_eip7702: the delegate)
+  address?: string; // related address or contract (e.g. EIP-7702 delegate, ATA owner/delegate, TRON signer, listed counterparty)
 }
 
 export interface PaymentHistoryScope {
@@ -2038,6 +2044,7 @@ export interface PaymentLiveResponse {
   network: PaymentNetwork;
   network_label: string;
   address: string;
+  checksum_warning?: boolean;
   as_of: string;
   heads: PaymentHeads;
   balance: PaymentBalanceRow[];
@@ -2052,6 +2059,7 @@ export interface PaymentHistoryResponse {
   asset: PaymentAsset;
   network: PaymentNetwork;
   address: string;
+  checksum_warning?: boolean;
   as_of: string;
   since: string;
   txs: PaymentTx[];

@@ -25,6 +25,7 @@ import {
 import {
   PaymentAlertsBanner,
   PaymentBalancePanel,
+  PaymentChecksumWarningBanner,
   PaymentLatestCard,
   PaymentSourcesFooter,
 } from './PaymentLivePanels';
@@ -464,6 +465,7 @@ function PaymentCheckSession({
   return (
     <div className="space-y-4">
       {liveError && <ErrorBanner message={liveError} />}
+      <PaymentChecksumWarningBanner show={live.checksum_warning} />
       <PaymentAlertsBanner alerts={live.alerts} network={live.network} />
       <PaymentBalancePanel live={live} />
       <PaymentLatestCard live={live} pollSec={pollMs / 1000} onInspect={onInspect} />
