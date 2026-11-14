@@ -1999,6 +1999,7 @@ export interface PaymentTx {
   token_contract: string;
   token_tier: PaymentTokenTier;
   counterparty: string;
+  input_addresses?: string[];
   block: number;
   failed: boolean;
   level: PaymentFinalityLevel;

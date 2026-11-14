@@ -164,6 +164,7 @@ func clonePayTxs(src []payTx) []payTx {
 			out[i].Flags = []string{}
 		}
 		out[i].CounterpartyHits = slices.Clone(src[i].CounterpartyHits)
+		out[i].InputAddresses = slices.Clone(src[i].InputAddresses)
 	}
 	return out
 }
@@ -1018,6 +1019,10 @@ func (h *APIHandler) PaymentCheckLive(w http.ResponseWriter, r *http.Request) {
 				},
 			}
 		case slices.Contains(tx.Flags, "counterparty_listed"):
+			listedAddr := tx.Counterparty
+			if tx.flaggedCounterparty != "" {
+				listedAddr = tx.flaggedCounterparty
+			}
 			listDesc := formatListedSources(tx.CounterpartyHits)
 			dirVerb := "from"
 			if tx.Direction == "out" {
@@ -1032,18 +1037,22 @@ func (h *APIHandler) PaymentCheckLive(w http.ResponseWriter, r *http.Request) {
 				alert: payAlert{
 					Severity: "critical",
 					Code:     "counterparty_listed",
-					Message:  fmt.Sprintf("Transfer (%s %s) %s listed counterparty %s (%s) in the last 24h%s.", tx.Amount, sym, dirVerb, tx.Counterparty, listDesc, note),
+					Message:  fmt.Sprintf("Transfer (%s %s) %s listed counterparty %s (%s) in the last 24h%s.", tx.Amount, sym, dirVerb, listedAddr, listDesc, note),
 					TxHash:   tx.TxHash,
-					Address:  tx.Counterparty,
+					Address:  listedAddr,
 				},
 			}
 		case slices.Contains(tx.Flags, "lookalike") || slices.Contains(tx.Flags, "lookalike_known"):
+			poisonAddr := tx.Counterparty
+			if tx.flaggedLookalike != "" {
+				poisonAddr = tx.flaggedLookalike
+			}
 			cand = txAlertCand{
 				prio: 1,
 				alert: payAlert{
 					Severity: "warning",
 					Code:     "poisoning_received",
-					Message:  fmt.Sprintf("Address poisoning attempt (%s %s) involving lookalike counterparty %s in the last 24h.", tx.Amount, sym, tx.Counterparty),
+					Message:  fmt.Sprintf("Address poisoning attempt (%s %s) involving lookalike counterparty %s in the last 24h.", tx.Amount, sym, poisonAddr),
 					TxHash:   tx.TxHash,
 				},
 			}

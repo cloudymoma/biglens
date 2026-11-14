@@ -80,32 +80,56 @@ func convertBTCTx(tx esploraTx, addr string) []payTx {
 		}
 	}
 
-	// Pure incoming transfer: addr contributes no inputs and receives outputs.
-	if vinSelf == 0 && voutSelf > 0 {
-		var bestCP string
-		var bestVal int64 = -1
+	// Net-incoming transfer: either pure incoming (vinSelf == 0 && voutSelf > 0)
+	// or collaborative / PayJoin incoming where addr receives strictly more sats
+	// than it contributed (voutSelf > vinSelf). Aggregate input sats per distinct
+	// non-self sender address and retain all distinct senders in InputAddresses.
+	if voutSelf > vinSelf {
+		netIn := voutSelf - vinSelf
+		var inputOrder []string
+		inputSums := make(map[string]int64)
 		for _, in := range tx.Vin {
-			if in.Prevout == nil || in.Prevout.ScriptpubkeyAddress == "" {
+			if in.Prevout == nil || in.Prevout.ScriptpubkeyAddress == "" || in.Prevout.ScriptpubkeyAddress == addr {
 				continue
 			}
-			if in.Prevout.Value > bestVal {
-				bestVal = in.Prevout.Value
-				bestCP = in.Prevout.ScriptpubkeyAddress
+			a := in.Prevout.ScriptpubkeyAddress
+			if _, seen := inputSums[a]; !seen {
+				inputOrder = append(inputOrder, a)
+			}
+			inputSums[a] += in.Prevout.Value
+		}
+		var bestCP string
+		var bestVal int64 = -1
+		for _, a := range inputOrder {
+			if inputSums[a] > bestVal {
+				bestVal = inputSums[a]
+				bestCP = a
+			}
+		}
+		var inputAddrs []string
+		if len(inputOrder) > 1 {
+			inputAddrs = make([]string, 0, len(inputOrder))
+			inputAddrs = append(inputAddrs, bestCP)
+			for _, a := range inputOrder {
+				if a != bestCP {
+					inputAddrs = append(inputAddrs, a)
+				}
 			}
 		}
 		return []payTx{{
-			TxHash:        tx.TxID,
-			ExplorerURL:   explorerURL,
-			Direction:     "in",
-			Timestamp:     tsStr,
-			Amount:        formatUnits(big.NewInt(voutSelf), 8),
-			Symbol:        "BTC",
-			TokenContract: "",
-			TokenTier:     tierNative,
-			Counterparty:  bestCP,
-			Block:         blk,
-			Flags:         slices.Clone(baseFlags),
-			rawValue:      strconv.FormatInt(voutSelf, 10),
+			TxHash:         tx.TxID,
+			ExplorerURL:    explorerURL,
+			Direction:      "in",
+			Timestamp:      tsStr,
+			Amount:         formatUnits(big.NewInt(netIn), 8),
+			Symbol:         "BTC",
+			TokenContract:  "",
+			TokenTier:      tierNative,
+			Counterparty:   bestCP,
+			InputAddresses: inputAddrs,
+			Block:          blk,
+			Flags:          slices.Clone(baseFlags),
+			rawValue:       strconv.FormatInt(netIn, 10),
 		}}
 	}
 
@@ -193,12 +217,36 @@ func fetchBTCRecent(ctx context.Context, addr string) ([]payTx, error) {
 
 // fetchBTCHistory paginates Esplora /address/{addr}/txs up to
 // payBTCHistoryMaxPages pages (S6), stopping once block_time < since.Unix().
+// All pages in an attempt are pinned to a single Esplora base URL.
 func fetchBTCHistory(ctx context.Context, addr string, since time.Time) ([]payTx, payHistoryScope, error) {
 	ctx, cancel := context.WithTimeout(ctx, payUpstreamTimeout)
 	defer cancel()
 
 	bases := esploraAPIBases()
 	scope := payHistoryScope{Hosts: hostsOf(bases...)}
+	if len(bases) == 0 {
+		return nil, scope, errors.New("unavailable")
+	}
+	deadline, _ := ctx.Deadline()
+	var lastErr error = errors.New("unavailable")
+	for i, base := range bases {
+		rem := time.Until(deadline)
+		if rem <= 0 {
+			return nil, scope, errors.New("timeout")
+		}
+		tryCtx, tryCancel := context.WithTimeout(ctx, rem/time.Duration(len(bases)-i))
+		out, gotScope, err := fetchBTCHistoryAtBase(tryCtx, base, scope.Hosts, addr, since)
+		tryCancel()
+		if err == nil {
+			return out, gotScope, nil
+		}
+		lastErr = err
+	}
+	return nil, scope, lastErr
+}
+
+func fetchBTCHistoryAtBase(ctx context.Context, base string, hosts []string, addr string, since time.Time) ([]payTx, payHistoryScope, error) {
+	scope := payHistoryScope{Hosts: hosts}
 	sinceSec := since.Unix()
 
 	var (
@@ -212,7 +260,7 @@ func fetchBTCHistory(ctx context.Context, addr string, since time.Time) ([]payTx
 		if page > 1 {
 			path = "/address/" + addr + "/txs/chain/" + lastChainTx
 		}
-		raw, code := esploraGet(ctx, path)
+		raw, code := esploraGetAt(ctx, base, path)
 		if code != "" {
 			return nil, scope, errors.New(code)
 		}

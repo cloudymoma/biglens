@@ -258,13 +258,15 @@ func applyFlags(txs []payTx, asset string, fam chainFamily) {
 	tainted := make(map[string]bool)
 	knownPoisoners := make(map[string]bool)
 	for i := range txs {
-		cp := canonFlagAddr(txs[i].Counterparty, fam)
-		if cp == "" {
-			continue
-		}
 		if slices.Contains(txs[i].CounterpartyHits, "scam_lookalikes") || slices.Contains(txs[i].Flags, "lookalike_known") {
-			tainted[cp] = true
-			knownPoisoners[cp] = true
+			target := txs[i].Counterparty
+			if txs[i].flaggedLookalike != "" {
+				target = txs[i].flaggedLookalike
+			}
+			if c := canonFlagAddr(target, fam); c != "" {
+				tainted[c] = true
+				knownPoisoners[c] = true
+			}
 		}
 	}
 
@@ -310,6 +312,21 @@ func applyFlags(txs []payTx, asset string, fam chainFamily) {
 				}
 			}
 		}
+		if tx.Direction == "in" {
+			for _, rawIn := range tx.InputAddresses {
+				inp := canonFlagAddr(rawIn, fam)
+				if inp == "" || inp == cp || trust[inp] == trustHigh {
+					continue
+				}
+				if hasLookalikeInTrust(inp, trust, fam) {
+					if !slices.Contains(flags, "lookalike") {
+						flags = append(flags, "lookalike")
+						tx.flaggedLookalike = rawIn
+					}
+					tainted[inp] = true
+				}
+			}
+		}
 
 		if cp != "" && knownPoisoners[cp] {
 			if !slices.Contains(flags, "lookalike_known") {
@@ -317,6 +334,19 @@ func applyFlags(txs []payTx, asset string, fam chainFamily) {
 			}
 			if tx.Direction == "out" && posAttempt && !slices.Contains(flags, "sent_to_lookalike") {
 				flags = append(flags, "sent_to_lookalike")
+			}
+		}
+		if tx.Direction == "in" {
+			for _, rawIn := range tx.InputAddresses {
+				inp := canonFlagAddr(rawIn, fam)
+				if inp != "" && knownPoisoners[inp] {
+					if !slices.Contains(flags, "lookalike_known") {
+						flags = append(flags, "lookalike_known")
+						if tx.flaggedLookalike == "" {
+							tx.flaggedLookalike = rawIn
+						}
+					}
+				}
 			}
 		}
 		if hadListed && !slices.Contains(flags, "counterparty_listed") {
@@ -332,14 +362,20 @@ func applyFlags(txs []payTx, asset string, fam chainFamily) {
 		tx.Flags = flags
 
 		// Update trust set after evaluating flags for this row.
-		if isOfficial && !tx.Failed && posVal && !dustVal && cp != "" && !knownPoisoners[cp] {
+		if isOfficial && !tx.Failed && posVal && !dustVal {
 			switch tx.Direction {
 			case "in":
-				if !tainted[cp] && trust[cp] < trustLow {
+				if cp != "" && !knownPoisoners[cp] && !tainted[cp] && trust[cp] < trustLow {
 					trust[cp] = trustLow
 				}
+				for _, rawIn := range tx.InputAddresses {
+					inp := canonFlagAddr(rawIn, fam)
+					if inp != "" && !knownPoisoners[inp] && !tainted[inp] && trust[inp] < trustLow {
+						trust[inp] = trustLow
+					}
+				}
 			case "out":
-				if !hasHighTrustLookalike(cp, trust, fam) {
+				if cp != "" && !knownPoisoners[cp] && !hasHighTrustLookalike(cp, trust, fam) {
 					trust[cp] = trustHigh
 					delete(tainted, cp)
 				}
@@ -475,13 +511,19 @@ func applyLocalHits(ctx context.Context, store *riskStore, network string, txs [
 	fam := chains[network].Family
 	seen := make(map[string]bool, len(txs))
 	var addrs []string
-	for _, tx := range txs {
-		cp := canonFlagAddr(tx.Counterparty, fam)
-		if cp == "" || seen[cp] {
-			continue
+	addAddr := func(raw string) {
+		c := canonFlagAddr(raw, fam)
+		if c == "" || seen[c] {
+			return
 		}
-		seen[cp] = true
-		addrs = append(addrs, cp)
+		seen[c] = true
+		addrs = append(addrs, c)
+	}
+	for _, tx := range txs {
+		addAddr(tx.Counterparty)
+		for _, inp := range tx.InputAddresses {
+			addAddr(inp)
+		}
 	}
 	if len(addrs) == 0 {
 		return nil
@@ -491,26 +533,53 @@ func applyLocalHits(ctx context.Context, store *riskStore, network string, txs [
 		return errors.New("unavailable")
 	}
 	for i := range txs {
-		cp := canonFlagAddr(txs[i].Counterparty, fam)
-		hits := pool[cp]
-		if len(hits) == 0 {
-			continue
+		candidates := make([]string, 0, 1+len(txs[i].InputAddresses))
+		if txs[i].Counterparty != "" {
+			candidates = append(candidates, txs[i].Counterparty)
 		}
-		txs[i].CounterpartyHits = slices.Clone(hits)
-		if hasListedCounterpartyHit(hits) && !slices.Contains(txs[i].Flags, "counterparty_listed") {
-			txs[i].Flags = append(txs[i].Flags, "counterparty_listed")
-		}
-		if slices.Contains(hits, "fake_token_deployers") && !slices.Contains(txs[i].Flags, "counterfeit_deployer") {
-			txs[i].Flags = append(txs[i].Flags, "counterfeit_deployer")
-		}
-		if slices.Contains(hits, "scam_lookalikes") {
-			if !slices.Contains(txs[i].Flags, "lookalike_known") {
-				txs[i].Flags = append(txs[i].Flags, "lookalike_known")
+		for _, inp := range txs[i].InputAddresses {
+			if inp != "" && !slices.Contains(candidates, inp) {
+				candidates = append(candidates, inp)
 			}
-			isOfficial := txs[i].TokenTier == tierNative || txs[i].TokenTier == tierBridged
-			if txs[i].Direction == "out" && isOfficial && !txs[i].Failed && isPositiveAmount(txs[i].Amount) && !slices.Contains(txs[i].Flags, "sent_to_lookalike") {
-				txs[i].Flags = append(txs[i].Flags, "sent_to_lookalike")
+		}
+		var mergedHits []string
+		for _, rawCand := range candidates {
+			cand := canonFlagAddr(rawCand, fam)
+			hits := pool[cand]
+			if len(hits) == 0 {
+				continue
 			}
+			for _, h := range hits {
+				if !slices.Contains(mergedHits, h) {
+					mergedHits = append(mergedHits, h)
+				}
+			}
+			if hasListedCounterpartyHit(hits) {
+				if !slices.Contains(txs[i].Flags, "counterparty_listed") {
+					txs[i].Flags = append(txs[i].Flags, "counterparty_listed")
+				}
+				if txs[i].flaggedCounterparty == "" {
+					txs[i].flaggedCounterparty = rawCand
+				}
+			}
+			if slices.Contains(hits, "fake_token_deployers") && !slices.Contains(txs[i].Flags, "counterfeit_deployer") {
+				txs[i].Flags = append(txs[i].Flags, "counterfeit_deployer")
+			}
+			if slices.Contains(hits, "scam_lookalikes") {
+				if !slices.Contains(txs[i].Flags, "lookalike_known") {
+					txs[i].Flags = append(txs[i].Flags, "lookalike_known")
+				}
+				if txs[i].flaggedLookalike == "" && rawCand != txs[i].Counterparty {
+					txs[i].flaggedLookalike = rawCand
+				}
+				isOfficial := txs[i].TokenTier == tierNative || txs[i].TokenTier == tierBridged
+				if txs[i].Direction == "out" && isOfficial && !txs[i].Failed && isPositiveAmount(txs[i].Amount) && rawCand == txs[i].Counterparty && !slices.Contains(txs[i].Flags, "sent_to_lookalike") {
+					txs[i].Flags = append(txs[i].Flags, "sent_to_lookalike")
+				}
+			}
+		}
+		if len(mergedHits) > 0 {
+			txs[i].CounterpartyHits = mergedHits
 		}
 	}
 	return nil

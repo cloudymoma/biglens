@@ -199,6 +199,36 @@ export default function PaymentTxDetail({
         </div>
 
         {/* Local list hits */}
+        {tx.input_addresses && tx.input_addresses.length > 1 && (
+          <div className="rounded border border-zinc-800 bg-zinc-950/60 px-2.5 py-2 text-[11px] text-zinc-300 space-y-1">
+            <div className="font-medium text-zinc-200">
+              All {tx.input_addresses.length} distinct input addresses (all screened against local lists):
+            </div>
+            <div className="flex flex-wrap gap-2">
+              {tx.input_addresses.map(inp => (
+                <span key={inp} className="inline-flex items-center gap-1 font-mono">
+                  <a
+                    href={netOpt.addrExplorer(inp)}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="text-zinc-200 hover:text-white underline underline-offset-2 inline-flex items-center gap-0.5 break-all"
+                  >
+                    {inp} <ExternalLink size={10} />
+                  </a>
+                  {onInspect && (
+                    <button
+                      type="button"
+                      onClick={() => onInspect(inp, network)}
+                      className="text-[10px] text-cyan-400 hover:text-cyan-300"
+                    >
+                      [risk]
+                    </button>
+                  )}
+                </span>
+              ))}
+            </div>
+          </div>
+        )}
         {tx.counterparty_hits && tx.counterparty_hits.length > 0 ? (
           <div className="flex flex-wrap items-center gap-2">
             <span className="text-red-300 font-medium">Local list hits:</span>

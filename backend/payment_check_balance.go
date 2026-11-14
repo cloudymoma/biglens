@@ -584,8 +584,8 @@ func btcTxNetForAddr(tx btcBalanceTx, addr string) int64 {
 
 // fetchBTCBalances computes finalized (>=6 conf), safe_delta (1-5 conf), and
 // latest_delta (0 conf mempool) balances in BTC using Esplora address stats and
-// recent chain transactions. Fails loud (Error="unavailable") if 1-5 conf txs
-// span more than payBTCBalanceMaxPages pages or if computed finalized < 0 (B4).
+// recent chain transactions. All reads within an attempt are pinned to a single
+// Esplora base URL so ChainStats and tx pages are never mixed across providers.
 func fetchBTCBalances(ctx context.Context, addr string, heads payHeads) []payBalanceRow {
 	ctx, cancel := context.WithTimeout(ctx, payUpstreamTimeout)
 	defer cancel()
@@ -596,6 +596,37 @@ func fetchBTCBalances(ctx context.Context, addr string, heads payHeads) []payBal
 		return []payBalanceRow{row}
 	}
 
+	bases := esploraAPIBases()
+	if len(bases) == 0 {
+		row.Error = "unavailable"
+		return []payBalanceRow{row}
+	}
+	deadline, _ := ctx.Deadline()
+	lastErr := "unavailable"
+	for i, base := range bases {
+		rem := time.Until(deadline)
+		if rem <= 0 {
+			row.Error = "timeout"
+			return []payBalanceRow{row}
+		}
+		tryCtx, tryCancel := context.WithTimeout(ctx, rem/time.Duration(len(bases)-i))
+		gotRow, errCode := fetchBTCBalancesAtBase(tryCtx, base, addr, heads)
+		tryCancel()
+		if errCode == "" {
+			return []payBalanceRow{gotRow}
+		}
+		lastErr = errCode
+		// "unavailable" here means deterministic >4-page unfinalized span or negative net, not an HTTP transport failure.
+		if errCode == "unavailable" {
+			break
+		}
+	}
+	row.Error = lastErr
+	return []payBalanceRow{row}
+}
+
+func fetchBTCBalancesAtBase(ctx context.Context, base, addr string, heads payHeads) (payBalanceRow, string) {
+	row := payBalanceRow{Label: "BTC", Contract: "", Tier: tierNative}
 	var (
 		addrRaw, txsRaw   []byte
 		addrCode, txsCode string
@@ -604,21 +635,19 @@ func fetchBTCBalances(ctx context.Context, addr string, heads payHeads) []payBal
 	wg.Add(2)
 	go func() {
 		defer wg.Done()
-		addrRaw, addrCode = esploraGet(ctx, "/address/"+addr)
+		addrRaw, addrCode = esploraGetAt(ctx, base, "/address/"+addr)
 	}()
 	go func() {
 		defer wg.Done()
-		txsRaw, txsCode = esploraGet(ctx, "/address/"+addr+"/txs")
+		txsRaw, txsCode = esploraGetAt(ctx, base, "/address/"+addr+"/txs")
 	}()
 	wg.Wait()
 
 	if addrCode != "" {
-		row.Error = addrCode
-		return []payBalanceRow{row}
+		return row, addrCode
 	}
 	if txsCode != "" {
-		row.Error = txsCode
-		return []payBalanceRow{row}
+		return row, txsCode
 	}
 
 	var addrInfo struct {
@@ -632,14 +661,12 @@ func fetchBTCBalances(ctx context.Context, addr string, heads payHeads) []payBal
 		} `json:"mempool_stats"`
 	}
 	if err := json.Unmarshal(addrRaw, &addrInfo); err != nil {
-		row.Error = "bad_response"
-		return []payBalanceRow{row}
+		return row, "bad_response"
 	}
 
 	var pageTxs []btcBalanceTx
 	if err := json.Unmarshal(txsRaw, &pageTxs); err != nil {
-		row.Error = "bad_response"
-		return []payBalanceRow{row}
+		return row, "bad_response"
 	}
 
 	var pendingConfirmedSats int64
@@ -670,15 +697,13 @@ func fetchBTCBalances(ctx context.Context, addr string, heads payHeads) []payBal
 			break
 		}
 
-		nextRaw, nextCode := esploraGet(ctx, "/address/"+addr+"/txs/chain/"+lastTxID)
+		nextRaw, nextCode := esploraGetAt(ctx, base, "/address/"+addr+"/txs/chain/"+lastTxID)
 		if nextCode != "" {
-			row.Error = nextCode
-			return []payBalanceRow{row}
+			return row, nextCode
 		}
 		pageTxs = nil
 		if err := json.Unmarshal(nextRaw, &pageTxs); err != nil {
-			row.Error = "bad_response"
-			return []payBalanceRow{row}
+			return row, "bad_response"
 		}
 	}
 
@@ -687,14 +712,13 @@ func fetchBTCBalances(ctx context.Context, addr string, heads payHeads) []payBal
 	finalizedSats := confirmedNet - pendingConfirmedSats
 
 	if !crossedFinalized || finalizedSats < 0 {
-		row.Error = "unavailable"
-		return []payBalanceRow{row}
+		return row, "unavailable"
 	}
 
 	row.Finalized = formatUnits(big.NewInt(finalizedSats), 8)
 	row.SafeDelta = formatSignedUnits(big.NewInt(pendingConfirmedSats), 8)
 	row.LatestDelta = formatSignedUnits(big.NewInt(mempoolNet), 8)
-	return []payBalanceRow{row}
+	return row, ""
 }
 
 func fetchSolanaNativeBalanceOnce(ctx context.Context, rpcs []string, addr, commitment string) (*big.Int, string) {

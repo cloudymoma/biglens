@@ -230,3 +230,12 @@ test('Step 2 alerts, checksum_warning banner, and tron_permission source label a
     'PaymentAlertsBanner must use alertAddressLabel(a.code) instead of hardcoding "contract" on non-contract alerts',
   );
 });
+
+test('Step 3 BTC multi-input incoming transfers surface co-input addresses in Latest and Detail panels', () => {
+  const liveSrc = readFileSync(livePanelsUrl, 'utf8');
+  const detailSrc = readFileSync(new URL('../src/opendata/crypto/PaymentTxDetail.tsx', import.meta.url), 'utf8');
+  assert.ok(
+    liveSrc.includes('input_addresses') && detailSrc.includes('input_addresses'),
+    'PaymentLivePanels and PaymentTxDetail must surface tx.input_addresses on multi-input BTC transfers',
+  );
+});

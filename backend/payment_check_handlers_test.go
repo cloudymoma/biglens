@@ -2747,3 +2747,78 @@ func TestPaymentCheckLiveSolanaNonCanonicalTokenBalances(t *testing.T) {
 		t.Fatalf("Alerts = %+v, want warning own_address_ata_delegate from non-canonical account delegate", r2.Alerts)
 	}
 }
+
+func TestPaymentCheckLiveBTCMultiInputScreening(t *testing.T) {
+	const (
+		btcSelf  = "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4"
+		btcClean = "bc1qxy2kgdygjrsqtzq2n0yrf2493p83kkfjhx0wlh"
+		btcOFAC  = "bc1qar0srrr7xfkvy5l643lydnw9re59gtzzwf5mdq"
+		btcPrior = "1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa"
+		btcMimic = "1A1zP9999999999999999999999999vfNa"
+	)
+	nowSec := time.Now().UTC().Unix()
+	origMempool, origDefault := mempoolBaseURL, defaultMempoolURLForFailover
+	t.Cleanup(func() {
+		mempoolBaseURL = origMempool
+		defaultMempoolURLForFailover = origDefault
+	})
+
+	btcSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/blocks":
+			fmt.Fprintf(w, `[
+				{"height":970600,"timestamp":%d},
+				{"height":970599,"timestamp":%d},
+				{"height":970598,"timestamp":%d},
+				{"height":970597,"timestamp":%d},
+				{"height":970596,"timestamp":%d},
+				{"height":970595,"timestamp":%d}
+			]`, nowSec, nowSec-600, nowSec-1200, nowSec-1800, nowSec-2400, nowSec-3000)
+		case "/api/address/" + btcSelf:
+			w.Write([]byte(`{"chain_stats":{"funded_txo_sum":260000000,"spent_txo_sum":0},"mempool_stats":{"funded_txo_sum":0,"spent_txo_sum":0}}`))
+		case "/api/address/" + btcSelf + "/txs":
+			// 3 incoming txs:
+			// 1. tx_multi_ofac (block 970600): 0.8 BTC from btcClean + 0.2 BTC from btcOFAC -> must flag counterparty_listed naming btcOFAC!
+			// 2. tx_multi_mimic (block 970599): 0.5 BTC from btcClean + 0.1 BTC from btcMimic (lookalike of btcPrior) -> must flag lookalike!
+			// 3. tx_prior (block 970590): 1.0 BTC from btcPrior (establishes trustLow on btcPrior)
+			fmt.Fprintf(w, `[
+				{"txid":"tx_multi_ofac","status":{"confirmed":true,"block_height":970600,"block_time":%d},"vin":[{"sequence":4294967295,"prevout":{"scriptpubkey_address":%q,"value":80000000}},{"sequence":4294967295,"prevout":{"scriptpubkey_address":%q,"value":20000000}}],"vout":[{"scriptpubkey_address":%q,"value":100000000}]},
+				{"txid":"tx_multi_mimic","status":{"confirmed":true,"block_height":970599,"block_time":%d},"vin":[{"sequence":4294967295,"prevout":{"scriptpubkey_address":%q,"value":50000000}},{"sequence":4294967295,"prevout":{"scriptpubkey_address":%q,"value":10000000}}],"vout":[{"scriptpubkey_address":%q,"value":60000000}]},
+				{"txid":"tx_prior","status":{"confirmed":true,"block_height":970590,"block_time":%d},"vin":[{"sequence":4294967295,"prevout":{"scriptpubkey_address":%q,"value":100000000}}],"vout":[{"scriptpubkey_address":%q,"value":100000000}]}
+			]`, nowSec-30, btcClean, btcOFAC, btcSelf,
+				nowSec-120, btcClean, btcMimic, btcSelf,
+				nowSec-7200, btcPrior, btcSelf)
+		default:
+			w.Write([]byte(`[]`))
+		}
+	}))
+	t.Cleanup(btcSrv.Close)
+	mempoolBaseURL = btcSrv.URL
+	defaultMempoolURLForFailover = "https://mempool.space"
+
+	h := newTestPaymentAPIHandler(t, nil, nil)
+	if err := h.risk.store.replaceList(context.Background(), "ofac", []listEntry{{Address: btcOFAC, Label: "SDN"}}, "h1", time.Now().UTC()); err != nil {
+		t.Fatalf("replaceList: %v", err)
+	}
+
+	resp := payLive(t, h, "asset=BTC&network=btc&address="+btcSelf)
+	if resp.Latest == nil || resp.Latest.TxHash != "tx_multi_ofac" || resp.Latest.Counterparty != btcClean {
+		t.Fatalf("Latest = %+v, want tx_multi_ofac with primary Counterparty=%s", resp.Latest, btcClean)
+	}
+
+	var ofacAlert, poisonAlert *payAlert
+	for i := range resp.Alerts {
+		switch resp.Alerts[i].TxHash {
+		case "tx_multi_ofac":
+			ofacAlert = &resp.Alerts[i]
+		case "tx_multi_mimic":
+			poisonAlert = &resp.Alerts[i]
+		}
+	}
+	if ofacAlert == nil || ofacAlert.Code != "counterparty_listed" || ofacAlert.Severity != "critical" || ofacAlert.Address != btcOFAC {
+		t.Fatalf("tx_multi_ofac alert = %+v, want critical counterparty_listed naming co-input %s", ofacAlert, btcOFAC)
+	}
+	if poisonAlert == nil || poisonAlert.Code != "poisoning_received" || poisonAlert.Severity != "warning" || !strings.Contains(poisonAlert.Message, btcMimic) {
+		t.Fatalf("tx_multi_mimic alert = %+v, want warning poisoning_received naming co-input %s", poisonAlert, btcMimic)
+	}
+}

@@ -394,6 +394,33 @@ func esploraAPIBases() []string {
 	return bases
 }
 
+func esploraGetAt(ctx context.Context, base, path string) ([]byte, string) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, base+path, nil)
+	if err != nil {
+		return nil, "bad_request"
+	}
+	req.Header.Set("User-Agent", "biglens/1.0")
+	resp, err := mempoolHTTPClient.Do(req)
+	if err != nil {
+		if ctx.Err() != nil {
+			return nil, "timeout"
+		}
+		return nil, upstreamErrCode(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusTooManyRequests {
+		return nil, "rate_limited"
+	}
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Sprintf("upstream_http_%d", resp.StatusCode)
+	}
+	raw, err := readCapped(resp.Body, 8<<20)
+	if err != nil {
+		return nil, "bad_response"
+	}
+	return raw, ""
+}
+
 func esploraGet(ctx context.Context, path string) ([]byte, string) {
 	bases := esploraAPIBases()
 	deadline := time.Now().Add(payUpstreamTimeout)
@@ -407,42 +434,15 @@ func esploraGet(ctx context.Context, path string) ([]byte, string) {
 			return nil, "timeout"
 		}
 		tryCtx, cancel := context.WithTimeout(ctx, rem/time.Duration(len(bases)-i))
-		req, err := http.NewRequestWithContext(tryCtx, http.MethodGet, base+path, nil)
-		if err != nil {
-			cancel()
-			return nil, "bad_request"
-		}
-		req.Header.Set("User-Agent", "biglens/1.0")
-		resp, err := mempoolHTTPClient.Do(req)
-		if err != nil {
-			cancel()
-			lastCode = upstreamErrCode(err)
-			if ctx.Err() != nil {
-				return nil, "timeout"
-			}
-			continue
-		}
-		if resp.StatusCode == http.StatusTooManyRequests {
-			resp.Body.Close()
-			cancel()
-			lastCode = "rate_limited"
-			continue
-		}
-		if resp.StatusCode != http.StatusOK {
-			code := fmt.Sprintf("upstream_http_%d", resp.StatusCode)
-			resp.Body.Close()
-			cancel()
-			lastCode = code
-			continue
-		}
-		raw, err := readCapped(resp.Body, 8<<20)
-		resp.Body.Close()
+		raw, code := esploraGetAt(tryCtx, base, path)
 		cancel()
-		if err != nil {
-			lastCode = "bad_response"
-			continue
+		if code == "" {
+			return raw, ""
 		}
-		return raw, ""
+		lastCode = code
+		if ctx.Err() != nil {
+			return nil, "timeout"
+		}
 	}
 	return nil, lastCode
 }

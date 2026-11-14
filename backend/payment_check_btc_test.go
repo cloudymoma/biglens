@@ -92,9 +92,45 @@ func TestConvertBTCTxIncomingOutgoingAndChange(t *testing.T) {
 			{ScriptpubkeyAddress: selfAddr, Value: 99_990_000},
 		},
 	}
-	consolRows := convertBTCTx(consolTx, selfAddr)
-	if len(consolRows) != 1 || consolRows[0].Direction != "out" || consolRows[0].Counterparty != selfAddr || consolRows[0].Amount != "0.9999" {
+	if consolRows := convertBTCTx(consolTx, selfAddr); len(consolRows) != 1 || consolRows[0].Direction != "out" || consolRows[0].Counterparty != selfAddr || consolRows[0].Amount != "0.9999" {
 		t.Fatalf("consolidation rows = %+v, want 1 self out row of 0.9999 BTC", consolRows)
+	}
+
+	// 4. Multi-UTXO same-sender aggregation + InputAddresses capture:
+	// senderA contributes 2 UTXOs (50M + 50M = 100M > senderB's 80M) -> Counterparty is senderA, InputAddresses = [senderA, senderB].
+	multiInTx := esploraTx{
+		TxID:   "dd04",
+		Status: esploraTxStatus{Confirmed: true, BlockHeight: 970601, BlockTime: 1791448000},
+		Vin: []esploraVin{
+			{Sequence: 0xffffffff, Prevout: &esploraPrevout{ScriptpubkeyAddress: senderA, Value: 50_000_000}},
+			{Sequence: 0xffffffff, Prevout: &esploraPrevout{ScriptpubkeyAddress: senderB, Value: 80_000_000}},
+			{Sequence: 0xffffffff, Prevout: &esploraPrevout{ScriptpubkeyAddress: senderA, Value: 50_000_000}},
+		},
+		Vout: []esploraVout{
+			{ScriptpubkeyAddress: selfAddr, Value: 170_000_000},
+		},
+	}
+	multiRows := convertBTCTx(multiInTx, selfAddr)
+	if len(multiRows) != 1 || multiRows[0].Counterparty != senderA || !slices.Equal(multiRows[0].InputAddresses, []string{senderA, senderB}) {
+		t.Fatalf("multi-UTXO incoming = %+v, want Counterparty=%s InputAddresses=[%s %s]", multiRows, senderA, senderA, senderB)
+	}
+
+	// 5. Net-incoming collaborative / PayJoin tx (self contributes 0.1 BTC, receives 1.1 BTC -> net +1.0 BTC incoming).
+	payJoinTx := esploraTx{
+		TxID:   "ee05",
+		Status: esploraTxStatus{Confirmed: true, BlockHeight: 970602, BlockTime: 1791448500},
+		Vin: []esploraVin{
+			{Sequence: 0xffffffff, Prevout: &esploraPrevout{ScriptpubkeyAddress: selfAddr, Value: 10_000_000}},
+			{Sequence: 0xffffffff, Prevout: &esploraPrevout{ScriptpubkeyAddress: senderB, Value: 105_000_000}},
+		},
+		Vout: []esploraVout{
+			{ScriptpubkeyAddress: selfAddr, Value: 110_000_000},
+			{ScriptpubkeyAddress: senderB, Value: 4_990_000},
+		},
+	}
+	pjRows := convertBTCTx(payJoinTx, selfAddr)
+	if len(pjRows) != 1 || pjRows[0].Direction != "in" || pjRows[0].Amount != "1" || pjRows[0].Counterparty != senderB {
+		t.Fatalf("PayJoin net-incoming rows = %+v, want 1 incoming row of 1 BTC from %s", pjRows, senderB)
 	}
 }
 
@@ -263,5 +299,54 @@ func TestFetchBTCBalancesFailsLoudWithoutFinalizedHead(t *testing.T) {
 	}
 	if resp.Balance[0].Finalized != "" {
 		t.Fatalf("Finalized = %q, want empty string (must never misreport finalized BTC as 0 when heads failed)", resp.Balance[0].Finalized)
+	}
+}
+
+func TestFetchBTCBalancesPinsSingleEsploraBaseAcrossReads(t *testing.T) {
+	const btcAddr = "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4"
+	origMempool, origDefault, origFallback := mempoolBaseURL, defaultMempoolURLForFailover, esploraFallbackAPI
+	defer func() {
+		mempoolBaseURL = origMempool
+		defaultMempoolURLForFailover = origDefault
+		esploraFallbackAPI = origFallback
+	}()
+
+	// Primary is at tip 970601 (with an extra 1.0 BTC confirmed tx) but fails /txs/chain/p1 with 502!
+	// Secondary is coherently at tip 970600 (1.5 BTC finalized, +0.5 BTC safe).
+	// If fetchBTCBalances mixed Primary's /address (3.0 BTC) with Secondary's /txs, Finalized would be wrong (2.5 BTC instead of 1.5 BTC)!
+	primarySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/address/" + btcAddr:
+			w.Write([]byte(`{"chain_stats":{"funded_txo_sum":300000000,"spent_txo_sum":0},"mempool_stats":{"funded_txo_sum":0,"spent_txo_sum":0}}`))
+		case "/api/address/" + btcAddr + "/txs":
+			w.Write([]byte(`[{"txid":"p1","status":{"confirmed":true,"block_height":970601},"vin":[],"vout":[{"scriptpubkey_address":"` + btcAddr + `","value":100000000}]}]`))
+		default:
+			w.WriteHeader(http.StatusBadGateway)
+		}
+	}))
+	defer primarySrv.Close()
+
+	secondarySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/address/" + btcAddr:
+			w.Write([]byte(`{"chain_stats":{"funded_txo_sum":200000000,"spent_txo_sum":0},"mempool_stats":{"funded_txo_sum":0,"spent_txo_sum":0}}`))
+		case "/api/address/" + btcAddr + "/txs":
+			w.Write([]byte(`[
+				{"txid":"s_safe","status":{"confirmed":true,"block_height":970598},"vin":[],"vout":[{"scriptpubkey_address":"` + btcAddr + `","value":50000000}]},
+				{"txid":"s_fin","status":{"confirmed":true,"block_height":970590},"vin":[],"vout":[{"scriptpubkey_address":"` + btcAddr + `","value":150000000}]}
+			]`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer secondarySrv.Close()
+
+	mempoolBaseURL = primarySrv.URL
+	defaultMempoolURLForFailover = primarySrv.URL
+	esploraFallbackAPI = secondarySrv.URL + "/api"
+
+	rows := fetchBTCBalances(context.Background(), btcAddr, payHeads{Latest: 970600, Safe: 970598, Finalized: 970595})
+	if len(rows) != 1 || rows[0].Error != "" || rows[0].Finalized != "1.5" || rows[0].SafeDelta != "+0.5" {
+		t.Fatalf("BTC balance row across failover = %+v, want coherent secondary read Finalized=1.5 SafeDelta=+0.5", rows)
 	}
 }

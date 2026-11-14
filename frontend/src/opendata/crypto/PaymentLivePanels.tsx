@@ -276,6 +276,7 @@ export function PaymentLatestCard({
             <PayerCleanlinessSection
               key={`${live.network}:${tx.tx_hash}:${tx.counterparty}`}
               payer={tx.counterparty}
+              coInputs={tx.input_addresses}
               network={live.network}
               onInspect={onInspect}
             />
@@ -445,16 +446,20 @@ function LatestSettlementBody({
 // an effect.
 function PayerCleanlinessSection({
   payer,
+  coInputs,
   network,
   onInspect,
 }: {
   payer: string;
+  coInputs?: string[];
   network: PaymentNetwork;
   onInspect?: (address: string, chain: AddressRiskChain) => void;
 }) {
   const [result, setResult] = useState<AddressRiskLookup | null>(null);
   const [error, setError] = useState<string>('');
   const [loading, setLoading] = useState<boolean>(true);
+  const extraInputs = (coInputs ?? []).filter(a => a && a !== payer);
+  const netOpt = PAY_NETWORKS[network];
 
   useEffect(() => {
     const ctrl = new AbortController();
@@ -513,6 +518,38 @@ function PayerCleanlinessSection({
                 ? "Payer screening sends the payer's address to configured TRON risk sources (TronGrid, GoPlus); OFAC and TRON freeze history checks run on this server."
                 : `Payer screening sends the payer's address to configured ${PAY_NETWORKS[network].label} risk sources (GoPlus, RPCs, Blockscout).`}
       </p>
+
+      {extraInputs.length > 0 && (
+        <div className="rounded-lg border border-zinc-800/80 bg-zinc-900/50 px-3 py-2 text-[11px] text-zinc-300 space-y-1">
+          <div className="font-medium text-zinc-200">
+            Multi-input transaction ({extraInputs.length + 1} distinct input addresses — all inputs screened against local lists):
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            {extraInputs.map(inp => (
+              <span key={inp} className="inline-flex items-center gap-1 font-mono text-zinc-300">
+                <a
+                  href={netOpt.addrExplorer(inp)}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="underline underline-offset-2 hover:text-white inline-flex items-center gap-0.5"
+                  title={inp}
+                >
+                  {shortAddr(inp)} <ExternalLink size={10} />
+                </a>
+                {onInspect && (
+                  <button
+                    type="button"
+                    onClick={() => onInspect(inp, network)}
+                    className="text-[10px] text-cyan-400 hover:text-cyan-300"
+                  >
+                    [risk]
+                  </button>
+                )}
+              </span>
+            ))}
+          </div>
+        </div>
+      )}
 
       {loading ? (
         <div className="text-xs text-zinc-500">Screening payer address {shortAddr(payer)}…</div>

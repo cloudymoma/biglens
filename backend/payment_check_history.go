@@ -10,6 +10,7 @@ import (
 	"math/big"
 	"net/http"
 	"net/url"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -34,24 +35,27 @@ const (
 var payLogsMaxSpan uint64 = 10000
 
 type payTx struct {
-	TxHash           string    `json:"tx_hash"`
-	ExplorerURL      string    `json:"explorer_url"`
-	Direction        string    `json:"direction"` // in | out
-	Timestamp        string    `json:"timestamp"` // RFC3339
-	Amount           string    `json:"amount"`
-	Symbol           string    `json:"symbol"`
-	TokenContract    string    `json:"token_contract"`
-	TokenTier        tokenTier `json:"token_tier"`
-	Counterparty     string    `json:"counterparty"`
-	Block            uint64    `json:"block"`
-	Failed           bool      `json:"failed"`
-	Level            payLevel  `json:"level"`
-	Progress         int       `json:"progress"`
-	EstSecLeft       int       `json:"est_sec_left"`
-	Flags            []string  `json:"flags"`
-	CounterpartyHits []string  `json:"counterparty_hits,omitempty"`
-	rawValue         string
-	sortTimeMs       int64
+	TxHash              string    `json:"tx_hash"`
+	ExplorerURL         string    `json:"explorer_url"`
+	Direction           string    `json:"direction"` // in | out
+	Timestamp           string    `json:"timestamp"` // RFC3339
+	Amount              string    `json:"amount"`
+	Symbol              string    `json:"symbol"`
+	TokenContract       string    `json:"token_contract"`
+	TokenTier           tokenTier `json:"token_tier"`
+	Counterparty        string    `json:"counterparty"`
+	InputAddresses      []string  `json:"input_addresses,omitempty"`
+	Block               uint64    `json:"block"`
+	Failed              bool      `json:"failed"`
+	Level               payLevel  `json:"level"`
+	Progress            int       `json:"progress"`
+	EstSecLeft          int       `json:"est_sec_left"`
+	Flags               []string  `json:"flags"`
+	CounterpartyHits    []string  `json:"counterparty_hits,omitempty"`
+	rawValue            string
+	sortTimeMs          int64
+	flaggedCounterparty string
+	flaggedLookalike    string
 }
 
 type payHistoryScope struct {
@@ -1374,6 +1378,9 @@ func mergeTxs(lists ...[]payTx) []payTx {
 				}
 				if !out[idx].Failed && tx.Failed {
 					out[idx].Failed = true
+				}
+				if len(out[idx].InputAddresses) == 0 && len(tx.InputAddresses) > 0 {
+					out[idx].InputAddresses = slices.Clone(tx.InputAddresses)
 				}
 				if out[idx].TokenTier == tierUnverified && tx.TokenTier != tierUnverified && tx.TokenTier != "" {
 					out[idx].TokenTier = tx.TokenTier
