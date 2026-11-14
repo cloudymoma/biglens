@@ -74,13 +74,25 @@ type payAlert struct {
 }
 
 type cachedPayHistory struct {
-	txs          []payTx
-	scope        payHistoryScope
-	since        string
-	freshUntil   time.Time
-	bgFreshUntil time.Time
-	retryAfter   time.Time
-	invalidated  bool
+	txs           []payTx
+	scope         payHistoryScope
+	since         string
+	freshUntil    time.Time
+	bgFreshUntil  time.Time
+	retryAfter    time.Time
+	retainedUntil time.Time
+	invalidated   bool
+}
+
+func (e *cachedPayHistory) remainingRetainTTL(now time.Time, fallback time.Duration) (time.Duration, bool) {
+	if e == nil || e.retainedUntil.IsZero() {
+		return fallback, true
+	}
+	rem := e.retainedUntil.Sub(now)
+	if rem <= 0 {
+		return 0, false
+	}
+	return rem, true
 }
 
 func (e *cachedPayHistory) isStaleForHistory(now time.Time) bool {
@@ -346,6 +358,10 @@ func formatListedSources(hits []string) string {
 			l = "MEW darklist"
 		case "stablecoin", "tron_stablecoin":
 			l = "stablecoin freeze list"
+		case "scam_lookalikes":
+			l = "Scam Radar poisoner"
+		case "fake_token_deployers":
+			l = "Scam Radar fake-token deployer"
 		}
 		if l != "" && !slices.Contains(labels, l) {
 			labels = append(labels, l)
@@ -398,7 +414,7 @@ func tronForeignPermAddrs(addr string, perms tronAccountPerms) []string {
 }
 
 func payTronPermissionAlert(asset, addr string, perms tronAccountPerms, foreignHits riskPool) *payAlert {
-	evalOne := func(label string, p *tronPermission) *payAlert {
+	evalOne := func(label string, p *tronPermission, isOwner bool) *payAlert {
 		if p == nil || len(p.Keys) == 0 {
 			return nil
 		}
@@ -426,7 +442,30 @@ func payTronPermissionAlert(asset, addr string, perms tronAccountPerms, foreignH
 		if len(foreignAddrs) > 0 {
 			firstForeign = foreignAddrs[0]
 		}
+		for _, fa := range foreignAddrs {
+			if hits := foreignHits[fa]; len(hits) > 0 {
+				return &payAlert{
+					Severity: "critical",
+					Code:     "own_address_tron_permission",
+					Message:  fmt.Sprintf("TRON %s grants signing weight to flagged address %s (%s) — revoke unauthorized keys immediately.", label, fa, formatListedSources(hits)),
+					Address:  fa,
+				}
+			}
+		}
+		canMoveOrReassign := isOwner || tronActiveOpsCanMoveFundsOrPerms(p.Operations)
 		if selfWeight < threshold {
+			if !canMoveOrReassign {
+				target := firstForeign
+				if target == "" {
+					target = "another key"
+				}
+				return &payAlert{
+					Severity: "warning",
+					Code:     "own_address_tron_permission",
+					Message:  fmt.Sprintf("TRON %s delegates non-transfer operations (e.g. staking/resource delegation) to %s — it cannot transfer %s or update permissions.", label, target, asset),
+					Address:  firstForeign,
+				}
+			}
 			var msg string
 			switch {
 			case selfWeight == 0 && firstForeign != "":
@@ -444,16 +483,6 @@ func payTronPermissionAlert(asset, addr string, perms tronAccountPerms, foreignH
 			}
 		}
 		if len(foreignAddrs) > 0 {
-			for _, fa := range foreignAddrs {
-				if hits := foreignHits[fa]; len(hits) > 0 {
-					return &payAlert{
-						Severity: "critical",
-						Code:     "own_address_tron_permission",
-						Message:  fmt.Sprintf("TRON %s grants signing weight to flagged address %s (%s) — revoke unauthorized keys immediately.", label, fa, formatListedSources(hits)),
-						Address:  fa,
-					}
-				}
-			}
 			return &payAlert{
 				Severity: "warning",
 				Code:     "own_address_tron_permission",
@@ -465,7 +494,7 @@ func payTronPermissionAlert(asset, addr string, perms tronAccountPerms, foreignH
 	}
 
 	var warnCand *payAlert
-	if a := evalOne("owner permission", perms.Owner); a != nil {
+	if a := evalOne("owner permission", perms.Owner, true); a != nil {
 		if a.Severity == "critical" {
 			return a
 		}
@@ -476,7 +505,7 @@ func payTronPermissionAlert(asset, addr string, perms tronAccountPerms, foreignH
 		if name := displayContractName(perms.Active[i].PermissionName); name != "" && name != "active" {
 			lbl = fmt.Sprintf("active permission %q", name)
 		}
-		if a := evalOne(lbl, &perms.Active[i]); a != nil {
+		if a := evalOne(lbl, &perms.Active[i], false); a != nil {
 			if a.Severity == "critical" {
 				return a
 			}
@@ -510,11 +539,11 @@ func paySolanaATAAlerts(asset, addr string, auths []solanaATAAuth, delegateHits 
 			if auth.DelegatedAmount != nil {
 				allowance = formatUnits(auth.DelegatedAmount, auth.Decimals) + " " + auth.Token
 			}
-			if len(delegateHits[auth.Delegate]) > 0 {
+			if hits := delegateHits[auth.Delegate]; len(hits) > 0 {
 				out = append(out, payAlert{
 					Severity: "critical",
 					Code:     "own_address_ata_delegate",
-					Message:  fmt.Sprintf("Canonical %s token account (%s) has an active delegate approval (%s) to sanctioned address %s — incoming %s can be swept.", auth.Token, auth.ATA, allowance, auth.Delegate, asset),
+					Message:  fmt.Sprintf("Canonical %s token account (%s) has an active delegate approval (%s) to flagged address %s (%s) — incoming %s can be swept.", auth.Token, auth.ATA, allowance, auth.Delegate, formatListedSources(hits), asset),
 					Address:  auth.Delegate,
 				})
 			} else {
@@ -715,6 +744,7 @@ func (h *APIHandler) PaymentCheckLive(w http.ResponseWriter, r *http.Request) {
 		delegateBS        blockscoutAddressInfo
 		delegateBSCode    string
 		delegateLocalHits []string
+		delegateLocalErr  error
 	)
 	if ownCode.Kind == evmCodeDelegated && ownCode.Delegate != "" {
 		var dg sync.WaitGroup
@@ -726,15 +756,20 @@ func (h *APIHandler) PaymentCheckLive(w http.ResponseWriter, r *http.Request) {
 		go func() {
 			defer dg.Done()
 			if store == nil {
+				delegateLocalErr = fmt.Errorf("unavailable")
 				return
 			}
 			pool, err := store.riskPoolForAddresses(bgCtx, network, []string{ownCode.Delegate})
 			if err != nil {
+				delegateLocalErr = fmt.Errorf("unavailable")
 				return
 			}
 			delegateLocalHits = slices.Clone(pool[ownCode.Delegate])
 		}()
 		dg.Wait()
+		if delegateLocalErr != nil {
+			localErr = fmt.Errorf("unavailable")
+		}
 	}
 
 	staleHist := false
@@ -771,10 +806,14 @@ func (h *APIHandler) PaymentCheckLive(w http.ResponseWriter, r *http.Request) {
 				// Retain existing history rows so 24h alerts never vanish while the
 				// history indexer catches up, while marking the entry invalidated so
 				// explicit /history calls refetch immediately.
-				invCopy := *histEntry
-				invCopy.invalidated = true
-				invCopy.retryAfter = now.Add(min(freshTTL, payHistoryMinStaleRetryWindow))
-				h.cache.SetWithTTL(histKey, &invCopy, retainTTL)
+				if remTTL, ok := histEntry.remainingRetainTTL(now, retainTTL); ok {
+					invCopy := *histEntry
+					invCopy.invalidated = true
+					invCopy.retryAfter = now.Add(min(freshTTL, payHistoryMinStaleRetryWindow))
+					h.cache.SetWithTTL(histKey, &invCopy, remTTL)
+				} else {
+					h.cache.Delete(histKey)
+				}
 			}
 			if canRetryInvalidated {
 				shouldSpawnBg = true
@@ -886,7 +925,8 @@ func (h *APIHandler) PaymentCheckLive(w http.ResponseWriter, r *http.Request) {
 		})
 	}
 	if ownCode.Kind == evmCodeDelegated {
-		alerts = append(alerts, payEIP7702Alert(ownCode.Delegate, delegateBS, delegateBSCode, delegateLocalHits))
+		screenIncomplete := delegateBSCode != "" || delegateLocalErr != nil
+		alerts = append(alerts, payEIP7702Alert(ownCode.Delegate, delegateBS, delegateBSCode, delegateLocalHits, screenIncomplete))
 	}
 	if network == "sol" && len(solATAAuths) > 0 {
 		var solDelAddrs []string
@@ -1077,9 +1117,22 @@ func (h *APIHandler) PaymentCheckLive(w http.ResponseWriter, r *http.Request) {
 			sources = append(sources, fSrc)
 		}
 		if eip7702Chains[network] {
-			cSrc := riskSource{ID: "eip7702", Status: "ok", Hosts: rpcHosts}
-			if ownCodeErr != "" {
+			eipHosts := slices.Clone(rpcHosts)
+			if ownCode.Kind == evmCodeDelegated && bsURL != "" {
+				for _, h := range hostsOf(bsURL) {
+					if !slices.Contains(eipHosts, h) {
+						eipHosts = append(eipHosts, h)
+					}
+				}
+			}
+			cSrc := riskSource{ID: "eip7702", Status: "ok", Hosts: eipHosts}
+			switch {
+			case ownCodeErr != "":
 				cSrc.Status, cSrc.Error = "error", ownCodeErr
+			case delegateBSCode != "":
+				cSrc.Status, cSrc.Error = "error", delegateBSCode
+			case delegateLocalErr != nil:
+				cSrc.Status, cSrc.Error = "error", "unavailable"
 			}
 			sources = append(sources, cSrc)
 		}
@@ -1171,11 +1224,15 @@ func (h *APIHandler) loadAndCachePayHistory(
 					if prev, ok := prevRaw.(*cachedPayHistory); ok && prev != nil {
 						failedAt := time.Now().UTC()
 						retryWindow := min(freshTTL, payHistoryMinStaleRetryWindow)
-						backoffCopy := *prev
-						backoffCopy.bgFreshUntil = failedAt.Add(retryWindow)
-						backoffCopy.retryAfter = failedAt.Add(retryWindow)
 						retainTTL := max(bgRefreshTTL, payHistoryRetainTTL)
-						h.cache.SetWithTTL(histKey, &backoffCopy, retainTTL)
+						if remTTL, stillValid := prev.remainingRetainTTL(failedAt, retainTTL); stillValid {
+							backoffCopy := *prev
+							backoffCopy.bgFreshUntil = failedAt.Add(retryWindow)
+							backoffCopy.retryAfter = failedAt.Add(retryWindow)
+							h.cache.SetWithTTL(histKey, &backoffCopy, remTTL)
+						} else {
+							h.cache.Delete(histKey)
+						}
 					}
 				}
 			}
@@ -1200,17 +1257,18 @@ func (h *APIHandler) loadAndCachePayHistory(
 		}
 		refreshedAt := time.Now().UTC()
 		retryWindow := min(freshTTL, payHistoryMinStaleRetryWindow)
+		retainTTL := max(bgRefreshTTL, payHistoryRetainTTL)
 		entry := &cachedPayHistory{
-			txs:          clonePayTxs(rawTxs),
-			scope:        scope,
-			since:        since.Format(time.RFC3339),
-			freshUntil:   refreshedAt.Add(freshTTL),
-			bgFreshUntil: refreshedAt.Add(bgRefreshTTL),
-			retryAfter:   refreshedAt.Add(retryWindow),
-			invalidated:  stillMissingExpected,
+			txs:           clonePayTxs(rawTxs),
+			scope:         scope,
+			since:         since.Format(time.RFC3339),
+			freshUntil:    refreshedAt.Add(freshTTL),
+			bgFreshUntil:  refreshedAt.Add(bgRefreshTTL),
+			retryAfter:    refreshedAt.Add(retryWindow),
+			retainedUntil: refreshedAt.Add(retainTTL),
+			invalidated:   stillMissingExpected,
 		}
 		if h.cache != nil {
-			retainTTL := max(bgRefreshTTL, payHistoryRetainTTL)
 			h.cache.SetWithTTL(histKey, entry, retainTTL)
 		}
 		return entry, nil

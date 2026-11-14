@@ -2543,4 +2543,113 @@ func TestPaymentCheckLiveTronAccountPermissions(t *testing.T) {
 	if src := payLiveSource(t, rErr, "tron_permission"); src.Status != "error" || src.Error != "upstream_http_502" {
 		t.Fatalf("failed /wallet/getaccount source = %+v, want status=error error=upstream_http_502", src)
 	}
+	failGetAccount.Store(false)
+
+	// 7. Energy-rental / staking-only active_permission operations bitmask (e.g. FreezeBalanceV2=54, DelegateResource=57, UnDelegateResource=58 -> byte 6=0x40, byte 7=0x06):
+	// cannot move TRX/TRC-20 or update permissions -> must be warning, NOT critical!
+	h.cache.Delete("pay:tronperm:" + tronSelf)
+	const stakeAndDelegateOnlyOps = "0000000000004006000000000000000000000000000000000000000000000000"
+	accountBody.Store(fmt.Sprintf(`{
+		"address":%q,
+		"owner_permission":{"permission_name":"owner","threshold":1,"keys":[{"address":%q,"weight":1}]},
+		"active_permission":[{"permission_name":"energy_rental","threshold":1,"operations":%q,"keys":[{"address":%q,"weight":1}]}]
+	}`, tronSelf, tronSelf, stakeAndDelegateOnlyOps, tronPartner))
+	rEnergyRental := payLive(t, h, qUSDT)
+	if hasAlertCodeSev(rEnergyRental.Alerts, "own_address_tron_permission", "critical") || !hasAlertCodeSev(rEnergyRental.Alerts, "own_address_tron_permission", "warning") {
+		t.Fatalf("energy-rental active_permission Alerts = %+v, want warning (never critical)", rEnergyRental.Alerts)
+	}
+
+	// 8. Active permission with TriggerSmartContract (ID 31 -> byte 3 = 0x80) or AccountPermissionUpdateContract (ID 46 -> byte 5 = 0x40) -> critical!
+	for name, opsHex := range map[string]string{
+		"trigger_smart_contract_31": "0000008000000000000000000000000000000000000000000000000000000000",
+		"permission_update_46":      "0000000000400000000000000000000000000000000000000000000000000000",
+		"transfer_trx_1":            "0200000000000000000000000000000000000000000000000000000000000000",
+	} {
+		h.cache.Delete("pay:tronperm:" + tronSelf)
+		accountBody.Store(fmt.Sprintf(`{
+			"address":%q,
+			"owner_permission":{"permission_name":"owner","threshold":1,"keys":[{"address":%q,"weight":1}]},
+			"active_permission":[{"permission_name":%q,"threshold":1,"operations":%q,"keys":[{"address":%q,"weight":1}]}]
+		}`, tronSelf, tronSelf, name, opsHex, tronPartner))
+		rDanger := payLive(t, h, qUSDT)
+		if !hasAlertCodeSev(rDanger.Alerts, "own_address_tron_permission", "critical") {
+			t.Fatalf("%s active_permission Alerts = %+v, want critical own_address_tron_permission", name, rDanger.Alerts)
+		}
+	}
+}
+
+func TestPaymentCheckLiveEIP7702DelegateEnrichmentFailureSurfacesSourceError(t *testing.T) {
+	t.Run("blockscout_failure_marks_eip7702_source_error", func(t *testing.T) {
+		rpc, _ := fakeEVMLiveRPC(t, eip7702TestCode, 0)
+		bsSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusBadGateway)
+		}))
+		defer bsSrv.Close()
+
+		h := newTestPaymentAPIHandler(t, map[string][]string{"base": {rpc.URL}}, map[string]string{"base": bsSrv.URL})
+		resp := payLive(t, h, "asset=USDC&network=base&address="+handlerTestEVMAddr)
+		if src := payLiveSource(t, resp, "eip7702"); src.Status != "error" || src.Error != "upstream_http_502" {
+			t.Fatalf("eip7702 source when delegate Blockscout fails = %+v, want status=error error=upstream_http_502", src)
+		}
+	})
+
+	t.Run("local_db_failure_marks_local_and_eip7702_error", func(t *testing.T) {
+		rpc, _ := fakeEVMLiveRPC(t, eip7702TestCode, 0)
+		h := newTestPaymentAPIHandler(t, map[string][]string{"eth": {rpc.URL}}, nil)
+		if err := h.risk.store.db.Close(); err != nil {
+			t.Fatalf("close db: %v", err)
+		}
+		resp := payLive(t, h, "asset=USDT&network=eth&address="+handlerTestEVMAddr)
+		if src := payLiveSource(t, resp, "local"); src.Status != "error" {
+			t.Fatalf("local source = %+v, want error", src)
+		}
+		if src := payLiveSource(t, resp, "eip7702"); src.Status != "error" {
+			t.Fatalf("eip7702 source when delegate local screening fails = %+v, want error", src)
+		}
+	})
+}
+
+func TestPaymentCheckLiveSolanaATAPrefersConfirmedOverProcessedRollback(t *testing.T) {
+	const (
+		solSelf  = "depMwrdSqn5y9fDkdotP4iGxTdxSaEHVE6QjnbcEmjN"
+		solOther = "9WzDXwBbmkg8ZTbNMqUxvQRAyrZzDsGYdLVL9zYtAWWM"
+	)
+	nowSec := time.Now().UTC().Unix()
+	solSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Method string            `json:"method"`
+			Params []json.RawMessage `json:"params"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		switch req.Method {
+		case "getSlot":
+			w.Write([]byte(`{"jsonrpc":"2.0","id":1,"result":454805000}`))
+		case "getBlockTime":
+			fmt.Fprintf(w, `{"jsonrpc":"2.0","id":1,"result":%d}`, nowSec)
+		case "getAccountInfo":
+			var cfg map[string]string
+			_ = json.Unmarshal(req.Params[len(req.Params)-1], &cfg)
+			if cfg["commitment"] == "processed" {
+				// Unconfirmed processed-only state shows solOther, while confirmed shows solSelf!
+				fmt.Fprintf(w, `{"jsonrpc":"2.0","id":1,"result":{"context":{"slot":454805001},"value":{"owner":"TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA","data":{"program":"spl-token","parsed":{"type":"account","info":{"owner":%q,"tokenAmount":{"amount":"25000000","decimals":6}}}}}}}`, solOther)
+				return
+			}
+			fmt.Fprintf(w, `{"jsonrpc":"2.0","id":1,"result":{"context":{"slot":454805000},"value":{"owner":"TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA","data":{"program":"spl-token","parsed":{"type":"account","info":{"owner":%q,"tokenAmount":{"amount":"25000000","decimals":6}}}}}}}`, solSelf)
+		case "getMultipleAccounts":
+			w.Write([]byte(`{"jsonrpc":"2.0","id":1,"result":{"context":{"slot":454805000},"value":[{"data":{"parsed":{"info":{"state":"initialized"}}}}]}}`))
+		case "getTokenAccountsByOwner":
+			w.WriteHeader(http.StatusForbidden)
+		case "getSignaturesForAddress":
+			w.Write([]byte(`{"jsonrpc":"2.0","id":1,"result":[]}`))
+		default:
+			w.WriteHeader(http.StatusBadRequest)
+		}
+	}))
+	defer solSrv.Close()
+
+	h := newTestPaymentAPIHandler(t, map[string][]string{"sol": {solSrv.URL}}, nil)
+	resp := payLive(t, h, "asset=USDC&network=sol&address="+solSelf)
+	if len(resp.Alerts) != 0 {
+		t.Fatalf("processed-only unconfirmed state fired Alerts = %+v, want none when confirmed commitment still has owner == solSelf", resp.Alerts)
+	}
 }

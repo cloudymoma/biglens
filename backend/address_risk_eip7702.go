@@ -246,7 +246,7 @@ func (h *APIHandler) ownDelegateBlockscout(ctx context.Context, network, bsURL, 
 // payEIP7702Alert builds the Payment Check own-address alert for an active
 // EIP-7702 delegation, escalating from warning to critical when either local
 // risk corpora or Blockscout flag the delegate contract.
-func payEIP7702Alert(delegate string, bs blockscoutAddressInfo, bsCode string, localHits []string) payAlert {
+func payEIP7702Alert(delegate string, bs blockscoutAddressInfo, bsCode string, localHits []string, screenIncomplete bool) payAlert {
 	var reasons []string
 	for _, hit := range localHits {
 		switch hit {
@@ -277,13 +277,17 @@ func payEIP7702Alert(delegate string, bs blockscoutAddressInfo, bsCode string, l
 			Address: delegate,
 		}
 	}
+	incompleteSuffix := ""
+	if screenIncomplete {
+		incompleteSuffix = " (delegate reputation check incomplete)"
+	}
 	if bsCode == "" && bs.Found && bs.IsVerified {
 		if name := displayContractName(bs.Name); name != "" {
 			return payAlert{
 				Severity: "warning",
 				Code:     "own_address_eip7702",
-				Message: fmt.Sprintf("Your receiving address has an active EIP-7702 delegation to verified contract %s (%s) — code at that contract can move incoming funds.",
-					name, delegate),
+				Message: fmt.Sprintf("Your receiving address has an active EIP-7702 delegation to verified contract %s (%s) — code at that contract can move incoming funds%s.",
+					name, delegate, incompleteSuffix),
 				Address: delegate,
 			}
 		}
@@ -291,8 +295,8 @@ func payEIP7702Alert(delegate string, bs blockscoutAddressInfo, bsCode string, l
 	return payAlert{
 		Severity: "warning",
 		Code:     "own_address_eip7702",
-		Message: fmt.Sprintf("Your receiving address has an active EIP-7702 delegation to %s — code at that contract can move incoming funds.",
-			delegate),
+		Message: fmt.Sprintf("Your receiving address has an active EIP-7702 delegation to %s — code at that contract can move incoming funds%s.",
+			delegate, incompleteSuffix),
 		Address: delegate,
 	}
 }

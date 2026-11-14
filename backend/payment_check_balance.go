@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"math/big"
@@ -228,7 +229,54 @@ type tronPermKey struct {
 type tronPermission struct {
 	PermissionName string        `json:"permission_name"`
 	Threshold      int64         `json:"threshold"`
+	Operations     string        `json:"operations"`
 	Keys           []tronPermKey `json:"keys"`
+}
+
+// tronDangerousContractTypes lists TRON Transaction.Contract.ContractType IDs
+// (from java-tron protocol/core/Tron.proto) whose execution can transfer value
+// out of the account, lock/swap assets on-chain, burn issuance fees, or modify
+// account permissions. Active permissions carry a 32-byte little-endian-bit
+// operations bitmask (`operations[id/8] & (1 << (id%8))`); an active permission
+// restricted exclusively to non-transfer operations (e.g. Stake 2.0
+// FreezeBalanceV2=54, UnfreezeBalanceV2=55, DelegateResource=57,
+// UnDelegateResource=58, VoteWitness=4) cannot move TRX/TRC-20 or change keys.
+var tronDangerousContractTypes = []int{
+	1,  // TransferContract (native TRX transfer)
+	2,  // TransferAssetContract (TRC-10 transfer)
+	6,  // AssetIssueContract (burns 1,024 TRX issue fee)
+	9,  // ParticipateAssetIssueContract (sends TRX to token issuer)
+	30, // CreateSmartContract (deploys contract + can transfer call_value TRX/TRC-10)
+	31, // TriggerSmartContract (calls TRC-20 transfer/approve + can transfer call_value TRX)
+	41, // ExchangeCreateContract (moves TRX/TRC-10 into DEX pool)
+	42, // ExchangeInjectContract (moves TRX/TRC-10 into DEX pool)
+	44, // ExchangeTransactionContract (swaps TRX/TRC-10)
+	46, // AccountPermissionUpdateContract (updates owner/active permissions)
+	51, // ShieldedTransferContract (shielded transfer)
+	52, // MarketSellAssetContract (locks/sells TRX or TRC-10 on DEX order book)
+}
+
+// tronActiveOpsCanMoveFundsOrPerms reports whether a TRON active_permission
+// operations hex bitmask authorizes any fund-moving or permission-changing
+// ContractType. Empty or malformed hex fails closed (returns true).
+func tronActiveOpsCanMoveFundsOrPerms(opsHex string) bool {
+	s := strings.TrimSpace(opsHex)
+	s = strings.TrimPrefix(strings.TrimPrefix(s, "0x"), "0X")
+	if s == "" {
+		return true
+	}
+	ops, err := hex.DecodeString(s)
+	if err != nil || len(ops) == 0 {
+		return true
+	}
+	for _, ct := range tronDangerousContractTypes {
+		byteIdx := ct / 8
+		bitIdx := uint(ct % 8)
+		if byteIdx < len(ops) && (ops[byteIdx]&(1<<bitIdx)) != 0 {
+			return true
+		}
+	}
+	return false
 }
 
 type tronAccountPerms struct {
@@ -745,15 +793,22 @@ func fetchSolanaBalancesAndAuth(ctx context.Context, rpcs []string, asset, addr 
 			}(i, c)
 		}
 		wg.Wait()
-		for i := range commitments {
-			if codes[i] == "" && auths[i].Initialized {
-				a := auths[i]
+		// Read ATA owner/delegate from confirmed commitment (or finalized if confirmed
+		// errored), never from rollback-prone processed state.
+		if codes[1] == "" {
+			if auths[1].Initialized {
+				a := auths[1]
 				a.Token = tok.Label
 				a.Decimals = tok.Decimals
 				a.ATA = ata
 				outAuths = append(outAuths, a)
-				break
 			}
+		} else if codes[2] == "" && auths[2].Initialized {
+			a := auths[2]
+			a.Token = tok.Label
+			a.Decimals = tok.Decimals
+			a.ATA = ata
+			outAuths = append(outAuths, a)
 		}
 		var errCode string
 		for _, c := range codes {
