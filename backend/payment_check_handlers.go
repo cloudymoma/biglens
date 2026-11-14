@@ -38,37 +38,39 @@ var payLagSamplers = map[string]*lagSampler{
 }
 
 type payLiveResponse struct {
-	Asset        string          `json:"asset"`
-	Network      string          `json:"network"`
-	NetworkLabel string          `json:"network_label"`
-	Address      string          `json:"address"`
-	AsOf         string          `json:"as_of"`
-	Heads        payHeads        `json:"heads"`
-	Balance      []payBalanceRow `json:"balance"`
-	BalanceError string          `json:"balance_error,omitempty"`
-	Latest       *payTx          `json:"latest"`
-	HistoryWarm  bool            `json:"history_warm"`
-	Alerts       []payAlert      `json:"alerts"`
-	Sources      []riskSource    `json:"sources"`
+	Asset           string          `json:"asset"`
+	Network         string          `json:"network"`
+	NetworkLabel    string          `json:"network_label"`
+	Address         string          `json:"address"`
+	ChecksumWarning bool            `json:"checksum_warning,omitempty"`
+	AsOf            string          `json:"as_of"`
+	Heads           payHeads        `json:"heads"`
+	Balance         []payBalanceRow `json:"balance"`
+	BalanceError    string          `json:"balance_error,omitempty"`
+	Latest          *payTx          `json:"latest"`
+	HistoryWarm     bool            `json:"history_warm"`
+	Alerts          []payAlert      `json:"alerts"`
+	Sources         []riskSource    `json:"sources"`
 }
 
 type payHistoryResponse struct {
-	Asset   string          `json:"asset"`
-	Network string          `json:"network"`
-	Address string          `json:"address"`
-	AsOf    string          `json:"as_of"`
-	Since   string          `json:"since"`
-	Txs     []payTx         `json:"txs"`
-	Scope   payHistoryScope `json:"scope"`
-	Sources []riskSource    `json:"sources"`
+	Asset           string          `json:"asset"`
+	Network         string          `json:"network"`
+	Address         string          `json:"address"`
+	ChecksumWarning bool            `json:"checksum_warning,omitempty"`
+	AsOf            string          `json:"as_of"`
+	Since           string          `json:"since"`
+	Txs             []payTx         `json:"txs"`
+	Scope           payHistoryScope `json:"scope"`
+	Sources         []riskSource    `json:"sources"`
 }
 
 type payAlert struct {
 	Severity string `json:"severity"` // critical | warning
-	Code     string `json:"code"`     // own_address_frozen | own_address_sanctioned | own_address_eip7702 | counterfeit_received | poisoning_received
+	Code     string `json:"code"`     // own_address_frozen | own_address_sanctioned | own_address_poisoner | own_address_flagged | own_address_eip7702 | counterfeit_received | sent_to_lookalike | counterparty_listed | poisoning_received
 	Message  string `json:"message"`
 	TxHash   string `json:"tx_hash,omitempty"`
-	Address  string `json:"address,omitempty"` // contract the alert refers to (own_address_eip7702: the delegate)
+	Address  string `json:"address,omitempty"` // related address or contract (e.g. EIP-7702 delegate, listed counterparty)
 }
 
 type cachedPayHistory struct {
@@ -333,27 +335,49 @@ func isTxExpectedInHistory(tx payTx, histCutoff string, truncatedStrict bool, no
 	return now.Sub(txTime) <= payHistoryWindow
 }
 
-func parsePaymentCheckParams(w http.ResponseWriter, r *http.Request) (asset, network, addr string, ok bool) {
+func formatListedSources(hits []string) string {
+	var labels []string
+	for _, h := range hits {
+		var l string
+		switch h {
+		case "ofac":
+			l = "OFAC SDN"
+		case "mew_darklist":
+			l = "MEW darklist"
+		case "stablecoin", "tron_stablecoin":
+			l = "stablecoin freeze list"
+		}
+		if l != "" && !slices.Contains(labels, l) {
+			labels = append(labels, l)
+		}
+	}
+	if len(labels) == 0 {
+		return "local risk list"
+	}
+	return strings.Join(labels, ", ")
+}
+
+func parsePaymentCheckParams(w http.ResponseWriter, r *http.Request) (asset, network, addr string, checksumWarn, ok bool) {
 	if r.Method != http.MethodGet {
 		writeError(w, "method not allowed", http.StatusMethodNotAllowed)
-		return "", "", "", false
+		return "", "", "", false, false
 	}
 	asset = strings.ToUpper(strings.TrimSpace(r.URL.Query().Get("asset")))
 	network = strings.ToLower(strings.TrimSpace(r.URL.Query().Get("network")))
 	if !validPair(asset, network) {
 		writeError(w, "unsupported asset/network", http.StatusBadRequest)
-		return "", "", "", false
+		return "", "", "", false, false
 	}
-	parsedAddr, _, err := parseChainAddress(network, r.URL.Query().Get("address"))
+	parsedAddr, warn, err := parseChainAddress(network, r.URL.Query().Get("address"))
 	if err != nil {
 		writeError(w, err.Error(), http.StatusBadRequest)
-		return "", "", "", false
+		return "", "", "", false, false
 	}
-	return asset, network, parsedAddr, true
+	return asset, network, parsedAddr, warn, true
 }
 
 func (h *APIHandler) PaymentCheckLive(w http.ResponseWriter, r *http.Request) {
-	asset, network, addr, ok := parsePaymentCheckParams(w, r)
+	asset, network, addr, checksumWarn, ok := parsePaymentCheckParams(w, r)
 	if !ok {
 		return
 	}
@@ -369,23 +393,24 @@ func (h *APIHandler) PaymentCheckLive(w http.ResponseWriter, r *http.Request) {
 	heads, headsErr := h.getPayHeads(bgCtx, network)
 
 	var (
-		balanceRows   []payBalanceRow
-		unsettledTxs  []payTx
-		unsettledErr  error
-		recentTxs     []payTx
-		recentErr     error
-		histTxs       []payTx
-		histEntry     *cachedPayHistory
-		histCutoff    string
-		histTruncated bool
-		hasHistCache  bool
-		histBgStale   bool
-		freezeStates  []issuerFreezeState
-		freezeErrCode string
-		ownOFACHit    bool
-		ownCode       evmCodeInfo
-		ownCodeErr    string
-		localErr      error
+		balanceRows     []payBalanceRow
+		unsettledTxs    []payTx
+		unsettledErr    error
+		recentTxs       []payTx
+		recentErr       error
+		histTxs         []payTx
+		histEntry       *cachedPayHistory
+		histCutoff      string
+		histTruncated   bool
+		hasHistCache    bool
+		histBgStale     bool
+		freezeStates    []issuerFreezeState
+		freezeErrCode   string
+		ownHits         []string
+		ownFreezeStates []stablecoinState
+		ownCode         evmCodeInfo
+		ownCodeErr      string
+		localErr        error
 	)
 
 	checkFreeze := hasAssetFreezeSupport(asset, network)
@@ -461,27 +486,63 @@ func (h *APIHandler) PaymentCheckLive(w http.ResponseWriter, r *http.Request) {
 		})
 	}
 
-	// 5. Own address local OFAC check
+	// 5. Own address local screening (OFAC, MEW darklist, Scam Radar poisoners & deployers, local freeze history)
 	g.Go(func() error {
 		if store == nil {
 			localErr = fmt.Errorf("unavailable")
 			return nil
 		}
-		hits, err := store.listHits(ctx, addr)
+		pool, err := store.riskPoolForAddresses(ctx, network, []string{addr})
 		if err != nil {
 			localErr = fmt.Errorf("unavailable")
 			return nil
 		}
-		for _, hit := range hits {
-			if hit.Source == "ofac" {
-				ownOFACHit = true
-				break
+		ownHits = slices.Clone(pool[addr])
+		if slices.Contains(ownHits, "stablecoin") {
+			st, err := store.stablecoinStates(ctx, addr)
+			if err != nil {
+				localErr = fmt.Errorf("unavailable")
+				return nil
 			}
+			ownFreezeStates = st
+		} else if slices.Contains(ownHits, "tron_stablecoin") {
+			st, err := store.tronStablecoinStates(ctx, addr)
+			if err != nil {
+				localErr = fmt.Errorf("unavailable")
+				return nil
+			}
+			ownFreezeStates = st
 		}
 		return nil
 	})
 
 	_ = g.Wait()
+
+	var (
+		delegateBS        blockscoutAddressInfo
+		delegateBSCode    string
+		delegateLocalHits []string
+	)
+	if ownCode.Kind == evmCodeDelegated && ownCode.Delegate != "" {
+		var dg sync.WaitGroup
+		dg.Add(2)
+		go func() {
+			defer dg.Done()
+			delegateBS, delegateBSCode = h.ownDelegateBlockscout(bgCtx, network, bsURL, ownCode.Delegate)
+		}()
+		go func() {
+			defer dg.Done()
+			if store == nil {
+				return
+			}
+			pool, err := store.riskPoolForAddresses(bgCtx, network, []string{ownCode.Delegate})
+			if err != nil {
+				return
+			}
+			delegateLocalHits = slices.Clone(pool[ownCode.Delegate])
+		}()
+		dg.Wait()
+	}
 
 	staleHist := false
 	var missingExpectedHashes []string
@@ -567,8 +628,12 @@ func (h *APIHandler) PaymentCheckLive(w http.ResponseWriter, r *http.Request) {
 	}
 
 	alerts := []payAlert{}
+	liveFrozenTokens := make(map[string]bool, len(freezeStates))
+	liveCheckedTokens := make(map[string]bool, len(freezeStates))
 	for _, st := range freezeStates {
+		liveCheckedTokens[st.Token] = true
 		if st.Frozen {
+			liveFrozenTokens[st.Token] = true
 			alerts = append(alerts, payAlert{
 				Severity: "critical",
 				Code:     "own_address_frozen",
@@ -576,21 +641,59 @@ func (h *APIHandler) PaymentCheckLive(w http.ResponseWriter, r *http.Request) {
 			})
 		}
 	}
-	if ownOFACHit {
+	for _, st := range ownFreezeStates {
+		if st.Action == "unfreeze" || liveFrozenTokens[st.Token] {
+			continue
+		}
+		// If live contract freeze check succeeded for this exact token and found it unfrozen,
+		// the address was unfrozen on-chain after the daily BigQuery sync cursor.
+		if checkFreeze && freezeErrCode == "" && (liveCheckedTokens[st.Token] || st.Token == asset) {
+			continue
+		}
+		if st.Token == asset {
+			alerts = append(alerts, payAlert{
+				Severity: "critical",
+				Code:     "own_address_frozen",
+				Message:  fmt.Sprintf("Local freeze history records this address as frozen by the %s contract (live contract check unavailable) — received %s may be unmovable.", st.Token, asset),
+			})
+		} else {
+			alerts = append(alerts, payAlert{
+				Severity: "warning",
+				Code:     "own_address_frozen",
+				Message:  fmt.Sprintf("This address is frozen by the %s contract in local freeze history — stablecoins on this address may be blocked.", st.Token),
+			})
+		}
+	}
+	if slices.Contains(ownHits, "ofac") {
 		alerts = append(alerts, payAlert{
 			Severity: "critical",
 			Code:     "own_address_sanctioned",
 			Message:  "This address appears on the OFAC SDN sanctions list.",
 		})
 	}
-	if ownCode.Kind == evmCodeDelegated {
+	if slices.Contains(ownHits, "scam_lookalikes") {
+		alerts = append(alerts, payAlert{
+			Severity: "critical",
+			Code:     "own_address_poisoner",
+			Message:  "This address is a known address-poisoning sender in Scam Radar — verify character-by-character that you entered your own receiving address.",
+		})
+	}
+	if slices.Contains(ownHits, "mew_darklist") {
 		alerts = append(alerts, payAlert{
 			Severity: "warning",
-			Code:     "own_address_eip7702",
-			Message: fmt.Sprintf("Your receiving address has an active EIP-7702 delegation to %s — code at that contract can move incoming funds.",
-				ownCode.Delegate),
-			Address: ownCode.Delegate,
+			Code:     "own_address_flagged",
+			Message:  "This address appears on the MyEtherWallet phishing/scam darklist — verify you entered your own receiving address.",
 		})
+	}
+	if slices.Contains(ownHits, "fake_token_deployers") {
+		alerts = append(alerts, payAlert{
+			Severity: "warning",
+			Code:     "own_address_flagged",
+			Message:  "This address is recorded in Scam Radar as a serial counterfeit-token deployer on Ethereum — verify you entered your own receiving address.",
+		})
+	}
+	if ownCode.Kind == evmCodeDelegated {
+		alerts = append(alerts, payEIP7702Alert(ownCode.Delegate, delegateBS, delegateBSCode, delegateLocalHits))
 	}
 	type txAlertCand struct {
 		prio  int
@@ -602,30 +705,54 @@ func (h *APIHandler) PaymentCheckLive(w http.ResponseWriter, r *http.Request) {
 		if !isWithinAlertWindow(tx.Timestamp, now) {
 			continue
 		}
+		sym := sanitizeTokenSymbol(tx.Symbol)
+		if sym == "" {
+			sym = asset
+		}
 		var cand txAlertCand
 		switch {
 		case slices.Contains(tx.Flags, "counterfeit_token"):
 			cand = txAlertCand{
-				prio: 3,
+				prio: 4,
 				alert: payAlert{
 					Severity: "critical",
 					Code:     "counterfeit_received",
-					Message:  fmt.Sprintf("Counterfeit %s transfer (%s %s) detected in the last 24h — not genuine %s.", asset, tx.Amount, tx.Symbol, asset),
+					Message:  fmt.Sprintf("Counterfeit %s transfer (%s %s) detected in the last 24h — not genuine %s.", asset, tx.Amount, sym, asset),
 					TxHash:   tx.TxHash,
 				},
 			}
 		case slices.Contains(tx.Flags, "sent_to_lookalike"):
-			msg := fmt.Sprintf("Outgoing transfer (%s %s) was sent to a lookalike address (%s) matching an earlier counterparty.", tx.Amount, tx.Symbol, tx.Counterparty)
+			msg := fmt.Sprintf("Outgoing transfer (%s %s) was sent to a lookalike address (%s) matching an earlier counterparty.", tx.Amount, sym, tx.Counterparty)
 			if tx.Failed {
-				msg = fmt.Sprintf("Failed outgoing transfer (%s %s) targeted a lookalike address (%s) matching an earlier counterparty — do not retry to this address.", tx.Amount, tx.Symbol, tx.Counterparty)
+				msg = fmt.Sprintf("Failed outgoing transfer (%s %s) targeted a lookalike address (%s) matching an earlier counterparty — do not retry to this address.", tx.Amount, sym, tx.Counterparty)
 			}
 			cand = txAlertCand{
-				prio: 2,
+				prio: 3,
 				alert: payAlert{
 					Severity: "critical",
 					Code:     "sent_to_lookalike",
 					Message:  msg,
 					TxHash:   tx.TxHash,
+				},
+			}
+		case slices.Contains(tx.Flags, "counterparty_listed"):
+			listDesc := formatListedSources(tx.CounterpartyHits)
+			dirVerb := "from"
+			if tx.Direction == "out" {
+				dirVerb = "to"
+			}
+			note := ""
+			if slices.Contains(tx.Flags, "zero_value") {
+				note = " (zero-value transfer — may be forged without sender signature)"
+			}
+			cand = txAlertCand{
+				prio: 2,
+				alert: payAlert{
+					Severity: "critical",
+					Code:     "counterparty_listed",
+					Message:  fmt.Sprintf("Transfer (%s %s) %s listed counterparty %s (%s) in the last 24h%s.", tx.Amount, sym, dirVerb, tx.Counterparty, listDesc, note),
+					TxHash:   tx.TxHash,
+					Address:  tx.Counterparty,
 				},
 			}
 		case slices.Contains(tx.Flags, "lookalike") || slices.Contains(tx.Flags, "lookalike_known"):
@@ -634,7 +761,7 @@ func (h *APIHandler) PaymentCheckLive(w http.ResponseWriter, r *http.Request) {
 				alert: payAlert{
 					Severity: "warning",
 					Code:     "poisoning_received",
-					Message:  fmt.Sprintf("Address poisoning attempt (%s %s) involving lookalike counterparty %s in the last 24h.", tx.Amount, tx.Symbol, tx.Counterparty),
+					Message:  fmt.Sprintf("Address poisoning attempt (%s %s) involving lookalike counterparty %s in the last 24h.", tx.Amount, sym, tx.Counterparty),
 					TxHash:   tx.TxHash,
 				},
 			}
@@ -752,18 +879,19 @@ func (h *APIHandler) PaymentCheckLive(w http.ResponseWriter, r *http.Request) {
 	}
 
 	writeJSON(w, payLiveResponse{
-		Asset:        asset,
-		Network:      network,
-		NetworkLabel: chains[network].Label,
-		Address:      addr,
-		AsOf:         now.Format(time.RFC3339),
-		Heads:        heads,
-		Balance:      balanceRows,
-		BalanceError: balErrStr,
-		Latest:       latest,
-		HistoryWarm:  hasHistCache && !staleHist,
-		Alerts:       alerts,
-		Sources:      sources,
+		Asset:           asset,
+		Network:         network,
+		NetworkLabel:    chains[network].Label,
+		Address:         addr,
+		ChecksumWarning: checksumWarn,
+		AsOf:            now.Format(time.RFC3339),
+		Heads:           heads,
+		Balance:         balanceRows,
+		BalanceError:    balErrStr,
+		Latest:          latest,
+		HistoryWarm:     hasHistCache && !staleHist,
+		Alerts:          alerts,
+		Sources:         sources,
 	})
 }
 
@@ -778,7 +906,7 @@ func (h *APIHandler) loadAndCachePayHistory(
 ) (*cachedPayHistory, error) {
 	if len(expectedHashes) == 0 && h.cache != nil {
 		if cached, ok := h.cache.Get(histKey); ok {
-			if entry, ok := cached.(*cachedPayHistory); ok && !entry.isStaleForHistory(now) {
+			if entry, ok := cached.(*cachedPayHistory); ok && !entry.isStaleForHistory(now) && !entry.isStaleForLiveBg(now) {
 				return entry, nil
 			}
 		}
@@ -787,7 +915,7 @@ func (h *APIHandler) loadAndCachePayHistory(
 	v, err, _ := h.sf.Do(histKey, func() (any, error) {
 		if len(expectedHashes) == 0 && h.cache != nil {
 			if cached, ok := h.cache.Get(histKey); ok {
-				if entry, ok := cached.(*cachedPayHistory); ok && !entry.isStaleForHistory(now) {
+				if entry, ok := cached.(*cachedPayHistory); ok && !entry.isStaleForHistory(now) && !entry.isStaleForLiveBg(now) {
 					return entry, nil
 				}
 			}
@@ -808,6 +936,19 @@ func (h *APIHandler) loadAndCachePayHistory(
 			rawTxs, scope, err = fetchEVMHistory(ctx, bsURL, asset, network, addr, since)
 		}
 		if err != nil {
+			if h.cache != nil {
+				if prevRaw, ok := h.cache.Get(histKey); ok {
+					if prev, ok := prevRaw.(*cachedPayHistory); ok && prev != nil {
+						failedAt := time.Now().UTC()
+						retryWindow := min(freshTTL, payHistoryMinStaleRetryWindow)
+						backoffCopy := *prev
+						backoffCopy.bgFreshUntil = failedAt.Add(retryWindow)
+						backoffCopy.retryAfter = failedAt.Add(retryWindow)
+						retainTTL := max(bgRefreshTTL, payHistoryRetainTTL)
+						h.cache.SetWithTTL(histKey, &backoffCopy, retainTTL)
+					}
+				}
+			}
 			return &cachedPayHistory{
 				txs:   clonePayTxs(rawTxs),
 				scope: scope,
@@ -852,7 +993,7 @@ func (h *APIHandler) loadAndCachePayHistory(
 }
 
 func (h *APIHandler) PaymentCheckHistory(w http.ResponseWriter, r *http.Request) {
-	asset, network, addr, ok := parsePaymentCheckParams(w, r)
+	asset, network, addr, checksumWarn, ok := parsePaymentCheckParams(w, r)
 	if !ok {
 		return
 	}
@@ -964,13 +1105,14 @@ func (h *APIHandler) PaymentCheckHistory(w http.ResponseWriter, r *http.Request)
 	sources = append(sources, localSrc)
 
 	writeJSON(w, payHistoryResponse{
-		Asset:   asset,
-		Network: network,
-		Address: addr,
-		AsOf:    now.Format(time.RFC3339),
-		Since:   sinceStr,
-		Txs:     txs,
-		Scope:   scope,
-		Sources: sources,
+		Asset:           asset,
+		Network:         network,
+		Address:         addr,
+		ChecksumWarning: checksumWarn,
+		AsOf:            now.Format(time.RFC3339),
+		Since:           sinceStr,
+		Txs:             txs,
+		Scope:           scope,
+		Sources:         sources,
 	})
 }

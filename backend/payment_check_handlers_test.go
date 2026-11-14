@@ -31,7 +31,11 @@ func newTestPaymentAPIHandler(t *testing.T, rpcs map[string][]string, blockscout
 	store := newTestRiskStore(t)
 	svc := newAddressRiskService(store, rpcs["eth"])
 	svc.chainRPCs = rpcs
-	svc.blockscoutURLs = blockscouts
+	bsMap := map[string]string{"eth": "", "arb": "", "op": "", "base": ""}
+	for k, v := range blockscouts {
+		bsMap[k] = v
+	}
+	svc.blockscoutURLs = bsMap
 	h := &APIHandler{
 		cache: NewCache(10 * time.Minute),
 		risk:  svc,
@@ -1946,5 +1950,379 @@ func TestRunSafePayBgRefreshRecoversPanic(t *testing.T) {
 	wg.Wait()
 	if !ran.Load() {
 		t.Fatal("expected background function to run")
+	}
+}
+
+func TestPaymentCheckLiveWiderOwnAddressScreening(t *testing.T) {
+	const (
+		poisonAddr   = "0xaaaa000000000000000000000000000000000001"
+		mewAddr      = "0xaaaa000000000000000000000000000000000002"
+		deployerAddr = "0xaaaa000000000000000000000000000000000003"
+		frozenAddr   = "0xaaaa000000000000000000000000000000000004"
+	)
+
+	var (
+		failFreezeRPC atomic.Bool
+		liveFrozenRPC atomic.Bool
+	)
+	nowSec := time.Now().UTC().Unix()
+	rpcSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Method string            `json:"method"`
+			Params []json.RawMessage `json:"params"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		switch req.Method {
+		case "eth_getBlockByNumber":
+			fmt.Fprintf(w, `{"jsonrpc":"2.0","id":1,"result":{"number":"0x64","timestamp":"0x%x"}}`, nowSec)
+		case "eth_getCode":
+			fmt.Fprint(w, `{"jsonrpc":"2.0","id":1,"result":"0x"}`)
+		case "eth_getBalance":
+			fmt.Fprint(w, `{"jsonrpc":"2.0","id":1,"result":"0x0"}`)
+		case "eth_call":
+			var callObj struct {
+				Data string `json:"data"`
+			}
+			_ = json.Unmarshal(req.Params[0], &callObj)
+			if strings.HasPrefix(strings.TrimPrefix(callObj.Data, "0x"), "e47d6060") {
+				if failFreezeRPC.Load() {
+					w.WriteHeader(http.StatusBadGateway)
+					return
+				}
+				if liveFrozenRPC.Load() {
+					fmt.Fprint(w, `{"jsonrpc":"2.0","id":1,"result":"0x0000000000000000000000000000000000000000000000000000000000000001"}`)
+					return
+				}
+			}
+			fmt.Fprint(w, `{"jsonrpc":"2.0","id":1,"result":"0x0000000000000000000000000000000000000000000000000000000000000000"}`)
+		case "eth_getLogs":
+			fmt.Fprint(w, `{"jsonrpc":"2.0","id":1,"result":[]}`)
+		}
+	}))
+	defer rpcSrv.Close()
+
+	bsSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, `{"status":"1","message":"OK","result":[]}`)
+	}))
+	defer bsSrv.Close()
+
+	h := newTestPaymentAPIHandler(t, map[string][]string{"eth": {rpcSrv.URL}}, map[string]string{"eth": bsSrv.URL})
+	ctx := context.Background()
+	now := time.Now().UTC()
+
+	if err := h.risk.store.upsertLookalikes(ctx, "eth", []lookalikeRow{
+		{Lookalike: poisonAddr, Imitated: handlerTestEVMPayer, Hits: 20, Victims: 7},
+	}, "2026-10-06"); err != nil {
+		t.Fatalf("upsertLookalikes: %v", err)
+	}
+	if err := h.risk.store.replaceList(ctx, "mew_darklist", []listEntry{
+		{Address: mewAddr, Label: "Phishing"},
+	}, "h1", now); err != nil {
+		t.Fatalf("replaceList: %v", err)
+	}
+	if err := replaceFakeTokenDeployersTx(ctx, h.risk.store.db, "eth", []fakeTokenDeployerRow{
+		{Address: deployerAddr, Contracts: 9, FirstSeen: "2026-01-01", LastSeen: "2026-09-01"},
+	}, "2026-10-06", now); err != nil {
+		t.Fatalf("replaceFakeTokenDeployersTx: %v", err)
+	}
+	if err := h.risk.store.insertStablecoinEvents(ctx, []stablecoinEvent{{
+		TxHash: "0xfrz1", LogIndex: 1, Token: "USDT", Action: "freeze",
+		Address: frozenAddr, BlockNumber: 50, BlockTime: "2026-10-01T00:00:00Z",
+	}}, "2026-09-01", "2026-10-05", now); err != nil {
+		t.Fatalf("insertStablecoinEvents: %v", err)
+	}
+
+	// 1. scam_lookalikes hit on own address -> critical own_address_poisoner
+	rPoison := payLive(t, h, "asset=USDT&network=eth&address="+poisonAddr)
+	if !hasAlertCodeSev(rPoison.Alerts, "own_address_poisoner", "critical") {
+		t.Errorf("poisonAddr Alerts = %+v, want critical own_address_poisoner", rPoison.Alerts)
+	}
+
+	// 2. mew_darklist hit on own address -> warning own_address_flagged
+	rMEW := payLive(t, h, "asset=USDT&network=eth&address="+mewAddr)
+	if !hasAlertCodeSev(rMEW.Alerts, "own_address_flagged", "warning") {
+		t.Errorf("mewAddr Alerts = %+v, want warning own_address_flagged", rMEW.Alerts)
+	}
+
+	// 3. fake_token_deployers hit on own address -> warning own_address_flagged
+	rDep := payLive(t, h, "asset=USDT&network=eth&address="+deployerAddr)
+	if !hasAlertCodeSev(rDep.Alerts, "own_address_flagged", "warning") {
+		t.Errorf("deployerAddr Alerts = %+v, want warning own_address_flagged", rDep.Alerts)
+	}
+
+	// 4a. Checking ETH (no live freeze call) on USDT-frozen address -> warning own_address_frozen from local DB
+	rFrozenETH := payLive(t, h, "asset=ETH&network=eth&address="+frozenAddr)
+	if !hasAlertCodeSev(rFrozenETH.Alerts, "own_address_frozen", "warning") {
+		t.Errorf("frozenAddr on ETH Alerts = %+v, want warning own_address_frozen", rFrozenETH.Alerts)
+	}
+
+	// 4b. Checking USDT when live RPC freeze call fails (502) -> critical own_address_frozen fallback from local DB
+	failFreezeRPC.Store(true)
+	rFrozenFallback := payLive(t, h, "asset=USDT&network=eth&address="+frozenAddr)
+	if !hasAlertCodeSev(rFrozenFallback.Alerts, "own_address_frozen", "critical") {
+		t.Errorf("frozenAddr on USDT with live RPC error Alerts = %+v, want critical own_address_frozen fallback", rFrozenFallback.Alerts)
+	}
+
+	// 4c. Checking USDT when live RPC freeze call succeeds with Frozen=true -> single critical own_address_frozen (no duplicate)
+	failFreezeRPC.Store(false)
+	liveFrozenRPC.Store(true)
+	rFrozenBoth := payLive(t, h, "asset=USDT&network=eth&address="+frozenAddr)
+	if n := countAlertCode(rFrozenBoth.Alerts, "own_address_frozen"); n != 1 {
+		t.Errorf("frozenAddr with both live & local freeze count = %d (%+v), want 1", n, rFrozenBoth.Alerts)
+	}
+
+	// 4d. Checking USDT when live RPC freeze call succeeds with Frozen=false (unfrozen on-chain since daily sync) -> 0 own_address_frozen alerts
+	liveFrozenRPC.Store(false)
+	rUnfrozenLive := payLive(t, h, "asset=USDT&network=eth&address="+frozenAddr)
+	if n := countAlertCode(rUnfrozenLive.Alerts, "own_address_frozen"); n != 0 {
+		t.Errorf("frozenAddr unfrozen live count = %d (%+v), want 0", n, rUnfrozenLive.Alerts)
+	}
+}
+
+func hasAlertCodeSev(alerts []payAlert, code, sev string) bool {
+	for _, a := range alerts {
+		if a.Code == code && a.Severity == sev {
+			return true
+		}
+	}
+	return false
+}
+
+func countAlertCode(alerts []payAlert, code string) int {
+	n := 0
+	for _, a := range alerts {
+		if a.Code == code {
+			n++
+		}
+	}
+	return n
+}
+
+func TestPaymentCheckLiveCounterpartyListedAlert(t *testing.T) {
+	nowSec := time.Now().UTC().Unix()
+	rpc, _ := fakeEVMLiveRPC(t, "0x", 0)
+	h := newTestPaymentAPIHandler(t, map[string][]string{"eth": {rpc.URL}}, nil)
+
+	const sanctionedPeer = "0xbbbb00000000000000000000000000000000beef"
+	ctx := context.Background()
+	if err := h.risk.store.replaceList(ctx, "ofac", []listEntry{{Address: sanctionedPeer, Label: "SDN"}}, "h1", time.Now().UTC()); err != nil {
+		t.Fatalf("replaceList: %v", err)
+	}
+	if err := h.risk.store.upsertLookalikes(ctx, "eth", []lookalikeRow{
+		{Lookalike: sanctionedPeer, Imitated: handlerTestEVMPayer, Hits: 5, Victims: 2},
+	}, "2026-10-06"); err != nil {
+		t.Fatalf("upsertLookalikes: %v", err)
+	}
+
+	histKey := "pay:hist:eth:USDT:" + handlerTestEVMAddr
+	h.cache.SetWithTTL(histKey, &cachedPayHistory{
+		txs: []payTx{{
+			TxHash:        "0xfrom_ofac",
+			Direction:     "in",
+			Timestamp:     time.Unix(nowSec-120, 0).UTC().Format(time.RFC3339),
+			Amount:        "250",
+			Symbol:        "USDT",
+			TokenContract: "0xdac17f958d2ee523a2206206994597c13d831ec7",
+			TokenTier:     tierNative,
+			Counterparty:  sanctionedPeer,
+			Block:         95,
+		}},
+		since: time.Unix(nowSec, 0).UTC().Add(-payHistoryWindow).Format(time.RFC3339),
+	}, payHistoryRetainTTL)
+
+	resp := payLive(t, h, "asset=USDT&network=eth&address="+handlerTestEVMAddr)
+	var got *payAlert
+	for i := range resp.Alerts {
+		if resp.Alerts[i].TxHash == "0xfrom_ofac" {
+			got = &resp.Alerts[i]
+		}
+	}
+	// Must win over warning poisoning_received (lookalike_known) on the same tx_hash!
+	if got == nil || got.Code != "counterparty_listed" || got.Severity != "critical" || got.Address != sanctionedPeer {
+		t.Fatalf("alert for 0xfrom_ofac = %+v, want critical counterparty_listed with Address=%s", got, sanctionedPeer)
+	}
+}
+
+func TestPaymentCheckLiveEIP7702DelegateEscalation(t *testing.T) {
+	t.Run("blockscout_flagged_escalates_and_never_sends_user_addr", func(t *testing.T) {
+		rpc, _ := fakeEVMLiveRPC(t, eip7702TestCode, 0)
+		var delegateHits, userAddrLeaks atomic.Int32
+		bsSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if strings.Contains(strings.ToLower(r.URL.String()), strings.TrimPrefix(handlerTestEVMAddr, "0x")) {
+				userAddrLeaks.Add(1)
+			}
+			if r.URL.Path == "/api/v2/addresses/"+eip7702TestDelegate {
+				delegateHits.Add(1)
+				w.Write([]byte(`{"is_contract":true,"is_scam":true,"reputation":"scam","public_tags":[{"display_name":"Drainer"}]}`))
+				return
+			}
+			w.WriteHeader(http.StatusNotFound)
+		}))
+		defer bsSrv.Close()
+
+		h := newTestPaymentAPIHandler(t, map[string][]string{"base": {rpc.URL}}, map[string]string{"base": bsSrv.URL})
+		q := "asset=USDC&network=base&address=" + handlerTestEVMAddr
+		resp := payLive(t, h, q)
+		_ = payLive(t, h, q) // 2nd poll should use cached delegate metadata
+
+		if userAddrLeaks.Load() != 0 {
+			t.Fatalf("Blockscout received user receiving address %d times, want 0", userAddrLeaks.Load())
+		}
+		if delegateHits.Load() != 1 {
+			t.Errorf("Blockscout delegate lookups = %d across 2 polls, want 1 (cached)", delegateHits.Load())
+		}
+		if !hasAlertCodeSev(resp.Alerts, "own_address_eip7702", "critical") {
+			t.Fatalf("Alerts = %+v, want critical own_address_eip7702 when delegate is flagged on Blockscout", resp.Alerts)
+		}
+	})
+
+	t.Run("local_risk_hit_escalates_without_blockscout", func(t *testing.T) {
+		rpc, _ := fakeEVMLiveRPC(t, eip7702TestCode, 0)
+		h := newTestPaymentAPIHandler(t, map[string][]string{"eth": {rpc.URL}}, nil)
+		if err := h.risk.store.replaceList(context.Background(), "ofac", []listEntry{{Address: eip7702TestDelegate, Label: "SDN"}}, "h", time.Now().UTC()); err != nil {
+			t.Fatalf("replaceList: %v", err)
+		}
+		resp := payLive(t, h, "asset=USDT&network=eth&address="+handlerTestEVMAddr)
+		if !hasAlertCodeSev(resp.Alerts, "own_address_eip7702", "critical") {
+			t.Fatalf("Alerts = %+v, want critical own_address_eip7702 when delegate is on local OFAC list", resp.Alerts)
+		}
+	})
+
+	t.Run("verified_named_delegate_and_transient_bs_error_retry", func(t *testing.T) {
+		rpc, _ := fakeEVMLiveRPC(t, eip7702TestCode, 0)
+		var shouldFail atomic.Bool
+		shouldFail.Store(true)
+		var calls atomic.Int32
+		bsSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			calls.Add(1)
+			if shouldFail.Load() {
+				w.WriteHeader(http.StatusBadGateway)
+				return
+			}
+			w.Write([]byte(`{"is_contract":true,"is_verified":true,"name":"AmbireAccount7702","is_scam":false,"reputation":"ok"}`))
+		}))
+		defer bsSrv.Close()
+
+		h := newTestPaymentAPIHandler(t, map[string][]string{"base": {rpc.URL}}, map[string]string{"base": bsSrv.URL})
+		q := "asset=USDC&network=base&address=" + handlerTestEVMAddr
+
+		// 1st poll: Blockscout fails -> warning still emitted, failure NOT cached.
+		r1 := payLive(t, h, q)
+		if !hasAlertCodeSev(r1.Alerts, "own_address_eip7702", "warning") {
+			t.Fatalf("1st poll Alerts = %+v, want warning own_address_eip7702", r1.Alerts)
+		}
+
+		// 2nd poll: Blockscout succeeds -> retries and includes verified contract name while keeping warning.
+		shouldFail.Store(false)
+		r2 := payLive(t, h, q)
+		if calls.Load() != 2 {
+			t.Errorf("Blockscout delegate calls = %d, want 2 (retried after 502)", calls.Load())
+		}
+		var msg string
+		for _, a := range r2.Alerts {
+			if a.Code == "own_address_eip7702" && a.Severity == "warning" {
+				msg = a.Message
+			}
+		}
+		if !strings.Contains(msg, "AmbireAccount7702") {
+			t.Fatalf("2nd poll EIP-7702 alert message = %q, want verified contract name AmbireAccount7702", msg)
+		}
+	})
+}
+
+func TestPaymentCheckChecksumWarning(t *testing.T) {
+	rpc, _ := fakeEVMLiveRPC(t, "0x", 0)
+	h := newTestPaymentAPIHandler(t, map[string][]string{"eth": {rpc.URL}}, nil)
+
+	const (
+		validChecksum = "0x5aAeb6053F3E94C9b9A09f33669435E7Ef1BeAed"
+		badChecksum   = "0x5aaeb6053f3e94c9b9a09f33669435e7ef1beaED"
+	)
+
+	check := func(addr string, wantWarn bool) {
+		t.Helper()
+		rec := httptest.NewRecorder()
+		h.PaymentCheckLive(rec, httptest.NewRequest(http.MethodGet, "/api/opendata/crypto/payment-check/live?asset=USDT&network=eth&address="+addr, nil))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("status = %d, body = %s", rec.Code, rec.Body.String())
+		}
+		var out struct {
+			Address         string `json:"address"`
+			ChecksumWarning bool   `json:"checksum_warning"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+			t.Fatalf("unmarshal: %v", err)
+		}
+		if out.Address != strings.ToLower(addr) {
+			t.Errorf("Address = %q, want %q", out.Address, strings.ToLower(addr))
+		}
+		if out.ChecksumWarning != wantWarn {
+			t.Errorf("addr %q ChecksumWarning = %v, want %v", addr, out.ChecksumWarning, wantWarn)
+		}
+	}
+
+	check(badChecksum, true)
+	check(validChecksum, false)
+	check(strings.ToLower(validChecksum), false)
+	check("0x"+strings.ToUpper(validChecksum[2:]), false)
+
+	recHist := httptest.NewRecorder()
+	h.PaymentCheckHistory(recHist, httptest.NewRequest(http.MethodGet, "/api/opendata/crypto/payment-check/history?asset=USDT&network=eth&address="+badChecksum, nil))
+	var histOut payHistoryResponse
+	if err := json.Unmarshal(recHist.Body.Bytes(), &histOut); err != nil {
+		t.Fatalf("unmarshal history: %v", err)
+	}
+	if !histOut.ChecksumWarning || histOut.Address != strings.ToLower(badChecksum) {
+		t.Errorf("/history ChecksumWarning=%v Address=%q, want true / lowercase", histOut.ChecksumWarning, histOut.Address)
+	}
+}
+
+func TestPaymentCheckLiveBgRefreshFailureBackoff(t *testing.T) {
+	rpc, _ := fakeEVMLiveRPC(t, "0x", 0)
+	var bsCalls atomic.Int32
+	var failBS atomic.Bool
+
+	bsSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("action") == "tokentx" {
+			bsCalls.Add(1)
+		}
+		if failBS.Load() {
+			w.WriteHeader(http.StatusBadGateway)
+			return
+		}
+		fmt.Fprint(w, `{"status":"1","message":"OK","result":[]}`)
+	}))
+	defer bsSrv.Close()
+
+	origBg := payHistoryBgRefreshTTL
+	payHistoryBgRefreshTTL = 20 * time.Millisecond
+	defer func() { payHistoryBgRefreshTTL = origBg }()
+
+	h := newTestPaymentAPIHandler(t, map[string][]string{"eth": {rpc.URL}}, map[string]string{"eth": bsSrv.URL})
+	q := "asset=USDT&network=eth&address=" + handlerTestEVMAddr
+
+	// Warm pay:hist cache.
+	recH := httptest.NewRecorder()
+	h.PaymentCheckHistory(recH, httptest.NewRequest(http.MethodGet, "/api/opendata/crypto/payment-check/history?"+q, nil))
+	if bsCalls.Load() != 1 {
+		t.Fatalf("initial bsCalls = %d, want 1", bsCalls.Load())
+	}
+
+	// Let bgFreshUntil expire while Blockscout goes down.
+	time.Sleep(35 * time.Millisecond)
+	failBS.Store(true)
+
+	// 1st /live triggers background refresh which fails; subsequent immediate /live polls must back off!
+	_ = payLive(t, h, q)
+	h.payBgWG.Wait()
+	callsAfterFirstBg := bsCalls.Load()
+	if callsAfterFirstBg != 2 {
+		t.Fatalf("bsCalls after 1st bg refresh = %d, want 2", callsAfterFirstBg)
+	}
+
+	_ = payLive(t, h, q)
+	h.payBgWG.Wait()
+	if bsCalls.Load() != callsAfterFirstBg {
+		t.Fatalf("expected failed idle bg refresh to back off instead of retrying on every poll; bsCalls went %d -> %d", callsAfterFirstBg, bsCalls.Load())
 	}
 }

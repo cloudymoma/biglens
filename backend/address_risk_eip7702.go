@@ -219,3 +219,80 @@ func (h *APIHandler) ownAddressCode(ctx context.Context, network, addr string, r
 	}
 	return info, ""
 }
+
+// ownDelegateBlockscout queries Blockscout metadata for an EIP-7702 delegate
+// contract (never the user's own receiving address), caching non-error results
+// per (network, delegate) for payOwnCodeTTL.
+func (h *APIHandler) ownDelegateBlockscout(ctx context.Context, network, bsURL, delegate string) (blockscoutAddressInfo, string) {
+	if bsURL == "" || delegate == "" {
+		return blockscoutAddressInfo{}, ""
+	}
+	key := "pay:eip7702bs:" + network + ":" + delegate
+	if h.cache != nil {
+		if v, ok := h.cache.Get(key); ok {
+			return v.(blockscoutAddressInfo), ""
+		}
+	}
+	info, code := fetchBlockscoutAddress(ctx, bsURL, delegate)
+	if code != "" {
+		return blockscoutAddressInfo{}, code
+	}
+	if h.cache != nil {
+		h.cache.SetWithTTL(key, info, payOwnCodeTTL)
+	}
+	return info, ""
+}
+
+// payEIP7702Alert builds the Payment Check own-address alert for an active
+// EIP-7702 delegation, escalating from warning to critical when either local
+// risk corpora or Blockscout flag the delegate contract.
+func payEIP7702Alert(delegate string, bs blockscoutAddressInfo, bsCode string, localHits []string) payAlert {
+	var reasons []string
+	for _, hit := range localHits {
+		switch hit {
+		case "ofac":
+			reasons = append(reasons, "OFAC SDN")
+		case "mew_darklist":
+			reasons = append(reasons, "MEW darklist")
+		case "scam_lookalikes":
+			reasons = append(reasons, "Scam Radar poisoner")
+		case "fake_token_deployers":
+			reasons = append(reasons, "Scam Radar fake-token deployer")
+		case "stablecoin", "tron_stablecoin":
+			reasons = append(reasons, "stablecoin freeze list")
+		}
+	}
+	if bs.Scam {
+		reasons = append(reasons, "Blockscout scam reputation")
+	}
+	if len(bs.RiskTags) > 0 {
+		reasons = append(reasons, "Blockscout risk tags: "+strings.Join(bs.RiskTags, ", "))
+	}
+	if len(reasons) > 0 {
+		return payAlert{
+			Severity: "critical",
+			Code:     "own_address_eip7702",
+			Message: fmt.Sprintf("Your receiving address has an active EIP-7702 delegation to flagged contract %s (%s) — incoming funds are at immediate risk of being swept.",
+				delegate, strings.Join(reasons, "; ")),
+			Address: delegate,
+		}
+	}
+	if bsCode == "" && bs.Found && bs.IsVerified {
+		if name := displayContractName(bs.Name); name != "" {
+			return payAlert{
+				Severity: "warning",
+				Code:     "own_address_eip7702",
+				Message: fmt.Sprintf("Your receiving address has an active EIP-7702 delegation to verified contract %s (%s) — code at that contract can move incoming funds.",
+					name, delegate),
+				Address: delegate,
+			}
+		}
+	}
+	return payAlert{
+		Severity: "warning",
+		Code:     "own_address_eip7702",
+		Message: fmt.Sprintf("Your receiving address has an active EIP-7702 delegation to %s — code at that contract can move incoming funds.",
+			delegate),
+		Address: delegate,
+	}
+}
