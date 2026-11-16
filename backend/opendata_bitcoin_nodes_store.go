@@ -65,6 +65,18 @@ SELECT taken_at, payload FROM btc_nodes_snapshot ORDER BY taken_at DESC LIMIT 1`
 	if err := json.Unmarshal([]byte(payload), &out); err != nil {
 		return nil, err
 	}
+	if out.Clients == nil {
+		out.Clients = []BtcNodeBucket{}
+	}
+	if out.CoreVersions == nil {
+		out.CoreVersions = []BtcNodeBucket{}
+	}
+	if out.Countries == nil {
+		out.Countries = []BtcNodeCountry{}
+	}
+	if out.ASNs == nil {
+		out.ASNs = []BtcNodeASN{}
+	}
 	if out.AsOf == "" {
 		out.AsOf = takenAt
 	}
@@ -188,9 +200,30 @@ func (ns *btcNodesSyncer) syncOnce(ctx context.Context) (retNodes *BtcNodes, ret
 	}
 
 	dist := computeNodeDistribution(agg, geoHits)
-	saveCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
-	_ = saveBtcNodesSnapshot(saveCtx, ns.store, dist)
-	cancel()
+	if geoErr != "" {
+		ns.mu.Lock()
+		prev := ns.cached
+		ns.mu.Unlock()
+		if prev == nil && ns.store != nil {
+			if persisted, err := loadLatestBtcNodesSnapshot(ctx, ns.store); err == nil && persisted != nil {
+				prev = persisted
+			}
+		}
+		if prev != nil && (len(prev.Countries) > 0 || len(prev.ASNs) > 0) {
+			dist.Countries = prev.Countries
+			dist.TotalASNs = prev.TotalASNs
+			dist.ASNs = prev.ASNs
+			dist.CloudShare = prev.CloudShare
+			dist.ASNNakamoto = prev.ASNNakamoto
+			dist.CountryNakamoto = prev.CountryNakamoto
+			dist.ASNHHI = prev.ASNHHI
+			dist.Unresolved = prev.Unresolved
+		}
+	} else {
+		saveCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+		_ = saveBtcNodesSnapshot(saveCtx, ns.store, dist)
+		cancel()
+	}
 
 	ns.mu.Lock()
 	ns.cached = &dist

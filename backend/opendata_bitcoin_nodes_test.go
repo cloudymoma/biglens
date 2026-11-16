@@ -1,6 +1,8 @@
 package main
 
 import (
+	"bytes"
+	"compress/gzip"
 	"context"
 	"encoding/json"
 	"math"
@@ -557,5 +559,80 @@ func TestDBIPOversizedDownloadRejectedAndPreservesOldFile(t *testing.T) {
 	keptRaw, err := os.ReadFile(oldFile)
 	if err != nil || len(keptRaw) != len(countryRaw) {
 		t.Fatalf("old file was not preserved intact: len=%d err=%v", len(keptRaw), err)
+	}
+}
+
+func TestDBIPPrevMonthFallbackAndDecompressionCap(t *testing.T) {
+	countryRaw, err := os.ReadFile(filepath.Join("testdata", "bitcoin", "dbip_country_sample.csv.gz"))
+	if err != nil {
+		t.Fatalf("read sample: %v", err)
+	}
+
+	// 1. Cold-start on the 1st of the month: 2026-11 returns 404, 2026-10 succeeds.
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "dbip-country-lite-2026-10.csv.gz") {
+			_, _ = w.Write(countryRaw)
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer srv.Close()
+
+	origURL := btcDBIPBaseURL
+	btcDBIPBaseURL = srv.URL
+	defer func() { btcDBIPBaseURL = origURL }()
+
+	gotPath, err := ensureSingleDBIPFile(context.Background(), t.TempDir(), "country", "2026-11", 3)
+	if err != nil || !strings.HasSuffix(gotPath, "dbip-country-lite-2026-10.csv.gz") {
+		t.Fatalf("prevMonth fallback got (%q, %v), want *-2026-10.csv.gz", gotPath, err)
+	}
+
+	// 2. Decompression bomb exceeding btcDBIPMaxDecompressedBytes is rejected.
+	origDecomp := btcDBIPMaxDecompressedBytes
+	btcDBIPMaxDecompressedBytes = 2048
+	defer func() { btcDBIPMaxDecompressedBytes = origDecomp }()
+
+	var buf bytes.Buffer
+	gzw := gzip.NewWriter(&buf)
+	for i := 0; i < 60; i++ {
+		_, _ = gzw.Write([]byte("1.0.0.1,1.0.0.1,US\n"))
+	}
+	_, _ = gzw.Write([]byte(strings.Repeat("1.0.0.2,1.0.0.2,DE\n", 300)))
+	_ = gzw.Close()
+
+	bombSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write(buf.Bytes())
+	}))
+	defer bombSrv.Close()
+	btcDBIPBaseURL = bombSrv.URL
+
+	if p, err := ensureSingleDBIPFile(context.Background(), t.TempDir(), "country", "2026-11", 3); err == nil {
+		t.Fatalf("expected decompression bomb rejection, got path=%q", p)
+	}
+}
+
+func TestBtcNodesEmptySlicesAndZeroGeoDenominator(t *testing.T) {
+	snap := &btcBitnodesSnapshot{
+		Timestamp:  1729000000,
+		TotalNodes: 2,
+		Nodes: map[string]json.RawMessage{
+			"203.0.113.10:8333": json.RawMessage(`[70016, "/Knots:27.1.0/", 1728990000, 1033]`),
+			"203.0.113.11:8333": json.RawMessage(`[70016, "/btcd:0.24.2/", 1728990000, 1033]`),
+		},
+	}
+	agg := aggregateBitnodes(snap)
+	nodes := computeNodeDistribution(agg, nil)
+	if nodes.CoreVersions == nil || nodes.Clients == nil || nodes.Countries == nil || nodes.ASNs == nil {
+		t.Fatalf("expected non-nil slices on BtcNodes, got CoreVersions=%v Countries=%v ASNs=%v", nodes.CoreVersions, nodes.Countries, nodes.ASNs)
+	}
+	if nodes.CountryNakamoto.Denominator != 0 || nodes.CountryNakamoto.CoveragePct != 0 || nodes.ASNNakamoto.Denominator != 0 || nodes.CloudShare.Denominator != 0 {
+		t.Fatalf("expected zero denominator/coverage when geoByIP is empty, got country=%+v asn=%+v", nodes.CountryNakamoto, nodes.ASNNakamoto)
+	}
+	rawJSON, err := json.Marshal(nodes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(rawJSON), `"core_versions":null`) || strings.Contains(string(rawJSON), `"countries":null`) || strings.Contains(string(rawJSON), `"asns":null`) {
+		t.Fatalf("serialized BtcNodes contains null array: %s", string(rawJSON))
 	}
 }

@@ -8,6 +8,7 @@ import (
 	"net/url"
 	"sort"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -49,14 +50,16 @@ type btcPriceSyncer struct {
 	coinmetricsURL     string
 	coinbaseCandlesURL string
 	krakenOHLCURL      string
+	onSynced           func(context.Context)
 
-	touched  atomic.Bool
-	warming  atomic.Bool
-	syncMu   sync.Mutex
-	mu       sync.RWMutex
-	loaded   bool
-	byDay    map[string]btcPriceDay
-	lastSync time.Time
+	touched     atomic.Bool
+	warming     atomic.Bool
+	syncMu      sync.Mutex
+	mu          sync.RWMutex
+	loaded      bool
+	byDay       map[string]btcPriceDay
+	lastSync    time.Time
+	lastAttempt time.Time
 }
 
 func newBtcPriceSyncer(store *riskStore, settings btcSettings, now func() time.Time) *btcPriceSyncer {
@@ -87,8 +90,13 @@ func (s *btcPriceSyncer) touchAsync() {
 		return
 	}
 	s.touched.Store(true)
+	now := s.now().UTC()
 	s.mu.RLock()
-	recent := time.Since(s.lastSync) < 10*time.Minute
+	last := s.lastAttempt
+	if s.lastSync.After(last) {
+		last = s.lastSync
+	}
+	recent := !last.IsZero() && now.Sub(last) < 10*time.Minute
 	s.mu.RUnlock()
 	if recent {
 		return
@@ -154,7 +162,12 @@ func (s *btcPriceSyncer) syncOnce(ctx context.Context) {
 	s.syncMu.Lock()
 	defer s.syncMu.Unlock()
 
+	s.mu.Lock()
+	s.lastAttempt = s.now().UTC()
+	s.mu.Unlock()
+
 	s.ensureLoaded(ctx)
+	var wrote bool
 
 	s.mu.RLock()
 	var earliest, latestCoinbase, latestExchange string
@@ -182,6 +195,7 @@ func (s *btcPriceSyncer) syncOnce(ctx context.Context) {
 		}
 		if len(boot) > 0 {
 			s.putRows(ctx, boot)
+			wrote = true
 		}
 	}
 
@@ -213,6 +227,9 @@ func (s *btcPriceSyncer) syncOnce(ctx context.Context) {
 	}
 	s.mu.RUnlock()
 	if startDate.After(yesterday) {
+		if wrote && s.onSynced != nil {
+			s.onSynced(ctx)
+		}
 		return
 	}
 
@@ -221,13 +238,18 @@ func (s *btcPriceSyncer) syncOnce(ctx context.Context) {
 		rows, ok := s.fetchCoinbaseCandlesRange(ctx, startDate, yesterday)
 		if len(rows) > 0 {
 			s.putRows(ctx, rows)
+			wrote = true
 		}
 		synced = ok
 	}
 	if !synced && s.settings.Providers["kraken"] {
 		if rows := s.fetchKrakenOHLC(ctx, startDate, yesterday); len(rows) > 0 {
 			s.putRows(ctx, rows)
+			wrote = true
 		}
+	}
+	if wrote && s.onSynced != nil {
+		s.onSynced(ctx)
 	}
 }
 
@@ -261,6 +283,10 @@ func (s *btcPriceSyncer) fetchBlockchainBootstrap(ctx context.Context) []btcPric
 }
 
 func (s *btcPriceSyncer) fetchCoinMetricsBootstrap(ctx context.Context) []btcPriceDay {
+	baseURL, err := url.Parse(s.coinmetricsURL)
+	if err != nil || baseURL.Host == "" {
+		return nil
+	}
 	nextURL := s.coinmetricsURL
 	var out []btcPriceDay
 	const maxPages = 20
@@ -294,7 +320,16 @@ func (s *btcPriceSyncer) fetchCoinMetricsBootstrap(ctx context.Context) []btcPri
 				Source: "coinmetrics",
 			})
 		}
-		nextURL = payload.NextPageURL
+		if payload.NextPageURL == "" {
+			nextURL = ""
+			break
+		}
+		nu, pErr := url.Parse(payload.NextPageURL)
+		if pErr != nil || !strings.EqualFold(nu.Scheme, baseURL.Scheme) || !strings.EqualFold(nu.Host, baseURL.Host) {
+			slog.Warn("btc prices: coinmetrics bootstrap rejected next_page_url", "url", payload.NextPageURL)
+			return nil
+		}
+		nextURL = nu.String()
 	}
 	if nextURL != "" {
 		slog.Warn("btc prices: coinmetrics bootstrap exceeded page cap", "max_pages", maxPages)
@@ -368,6 +403,10 @@ func (s *btcPriceSyncer) fetchKrakenOHLC(ctx context.Context, from, to civil.Dat
 	}
 	if code := btcGetJSON(ctx, u.String(), btcDefaultMaxBody, &payload); code != "" {
 		slog.Warn("btc prices: kraken OHLC failed", "code", code)
+		return nil
+	}
+	if len(payload.Error) > 0 {
+		slog.Warn("btc prices: kraken OHLC api error", "errors", payload.Error)
 		return nil
 	}
 	fromStr, toStr := from.String(), to.String()

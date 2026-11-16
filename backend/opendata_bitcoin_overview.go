@@ -621,10 +621,12 @@ func (h *APIHandler) BitcoinOverview(w http.ResponseWriter, r *http.Request) {
 	wg.Wait()
 
 	// Consolidation signal from live mempool fee & backlog.
-	if memRaw != nil && memErr == nil {
-		s.lastGood.Set("opendata:bitcoin:live:memraw", memRaw, nowStr)
-	} else if prev, _, ok := s.lastGood.Get("opendata:bitcoin:live:memraw"); ok {
-		memRaw, _ = prev.(*btcLiveRaw)
+	if s.providerEnabled("mempool") {
+		if memRaw != nil && memErr == nil {
+			s.lastGood.Set("opendata:bitcoin:live:memraw", memRaw, nowStr)
+		} else if prev, _, ok := s.lastGood.Get("opendata:bitcoin:live:memraw"); ok {
+			memRaw, _ = prev.(*btcLiveRaw)
+		}
 	}
 	var economy, blocksToClear float64
 	var tipHeight int64
@@ -665,18 +667,28 @@ func (h *APIHandler) BitcoinOverview(w http.ResponseWriter, r *http.Request) {
 			if last.ExchangeSharePct != nil {
 				exchangeBalancePct = last.ExchangeSharePct
 			}
-			start := max(0, len(flows)-7)
-			var sumUSD float64
-			var cntUSD int
-			for i := start; i < len(flows); i++ {
-				if flows[i].NetFlowUSD != nil {
-					sumUSD += *flows[i].NetFlowUSD
-					cntUSD++
+		}
+		cutoff7d := now.AddDate(0, 0, -7).Format("2006-01-02")
+		var sumUSD, sumBTC float64
+		var cntUSD, cntBTC int
+		for _, r := range cmRows {
+			if r.Date <= cutoff7d {
+				continue
+			}
+			if r.NetFlowExUSD != nil {
+				sumUSD += *r.NetFlowExUSD
+				cntUSD++
+				if r.PriceUSD != nil && *r.PriceUSD > 0 {
+					sumBTC += *r.NetFlowExUSD / *r.PriceUSD
+					cntBTC++
 				}
 			}
-			if cntUSD > 0 {
-				exchangeNetFlow7dUSD = &sumUSD
-			}
+		}
+		if cntUSD > 0 {
+			exchangeNetFlow7dUSD = &sumUSD
+		}
+		if cntBTC > 0 {
+			exchangeNetFlow7dBTC = &sumBTC
 		}
 	}
 

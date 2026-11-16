@@ -41,7 +41,10 @@ func (s *riskStore) hasBtcMarketDaily(ctx context.Context, day string) (bool, er
 		return false, err
 	}
 	var existing string
-	err := s.db.QueryRowContext(ctx, `SELECT day FROM btc_market_daily WHERE day = ?`, day).Scan(&existing)
+	err := s.db.QueryRowContext(ctx,
+		`SELECT day FROM btc_market_daily WHERE day = ? AND payload NOT LIKE '%"total_oi_usd":null%'`,
+		day,
+	).Scan(&existing)
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, nil
 	}

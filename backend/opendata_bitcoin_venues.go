@@ -352,6 +352,17 @@ func newOKXAdapter() *okxAdapter {
 	return &okxAdapter{baseURL: btcOKXBaseURL}
 }
 
+func okxEnvelopeErrCode(code string) string {
+	code = strings.TrimSpace(code)
+	if code == "" || code == "0" {
+		return ""
+	}
+	if code == "50011" {
+		return "rate_limited"
+	}
+	return "bad_response"
+}
+
 func (a *okxAdapter) ID() string { return "okx" }
 
 func (a *okxAdapter) Fetch(ctx context.Context) (btcVenueDeriv, string) {
@@ -371,6 +382,9 @@ func (a *okxAdapter) Fetch(ctx context.Context) (btcVenueDeriv, string) {
 	if code := btcGetJSON(ctx, base+"/api/v5/market/ticker?instId=BTC-USDT-SWAP", btcDefaultMaxBody, &tickerResp); code != "" {
 		return out, code
 	}
+	if envErr := okxEnvelopeErrCode(tickerResp.Code); envErr != "" {
+		return out, envErr
+	}
 	if len(tickerResp.Data) == 0 {
 		return out, "bad_response"
 	}
@@ -384,6 +398,9 @@ func (a *okxAdapter) Fetch(ctx context.Context) (btcVenueDeriv, string) {
 	}
 	if code := btcGetJSON(ctx, base+"/api/v5/public/open-interest?instType=SWAP&instId=BTC-USDT-SWAP", btcDefaultMaxBody, &oiResp); code != "" {
 		return out, code
+	}
+	if envErr := okxEnvelopeErrCode(oiResp.Code); envErr != "" {
+		return out, envErr
 	}
 	if len(oiResp.Data) == 0 {
 		return out, "bad_response"
@@ -399,6 +416,9 @@ func (a *okxAdapter) Fetch(ctx context.Context) (btcVenueDeriv, string) {
 	}
 	if code := btcGetJSON(ctx, base+"/api/v5/public/funding-rate?instId=BTC-USDT-SWAP", btcDefaultMaxBody, &fundResp); code != "" {
 		return out, code
+	}
+	if envErr := okxEnvelopeErrCode(fundResp.Code); envErr != "" {
+		return out, envErr
 	}
 	if len(fundResp.Data) == 0 {
 		return out, "bad_response"
@@ -451,6 +471,12 @@ func fetchOKXRubikHistory(ctx context.Context, baseURL string) ([]BtcOKXRubikPoi
 	}
 	if code := btcGetJSON(ctx, base+"/api/v5/rubik/stat/contracts/open-interest-volume?ccy=BTC&period=1D", btcDefaultMaxBody, &raw); code != "" {
 		return nil, code
+	}
+	if envErr := okxEnvelopeErrCode(raw.Code); envErr != "" {
+		return nil, envErr
+	}
+	if len(raw.Data) == 0 {
+		return nil, "empty_response"
 	}
 	out := make([]BtcOKXRubikPoint, 0, len(raw.Data))
 	for _, row := range raw.Data {
@@ -606,6 +632,9 @@ func (a *coinbaseAdapter) Fetch(ctx context.Context) (btcVenueDeriv, string) {
 		if rate, ok := parseBtcFloat(intxRaw.Quote.PredictedFunding); ok {
 			out.Funding8hPct = btcFloatPtr(rate * 8.0 * 100.0)
 			out.FundingAPRPct = btcFloatPtr(fundingAPR(rate, 1.0))
+			if out.INTXOIUSD != nil && *out.INTXOIUSD > 0 {
+				out.PerpOIUSD = out.INTXOIUSD
+			}
 		}
 	}
 	if out.MarkPrice > 0 && out.IndexPrice > 0 {
@@ -683,6 +712,9 @@ func (a *krakenAdapter) Fetch(ctx context.Context) (btcVenueDeriv, string) {
 	}
 	if code := btcGetJSON(ctx, u, btcDefaultMaxBody, &resp); code != "" {
 		return out, code
+	}
+	if resp.Result != "" && !strings.EqualFold(resp.Result, "success") {
+		return out, "bad_response"
 	}
 
 	now := a.now().UTC()

@@ -5,6 +5,8 @@ import (
 	"sort"
 	"strings"
 	"time"
+
+	"cloud.google.com/go/civil"
 )
 
 var btcHalvingEpochs = []struct {
@@ -379,4 +381,116 @@ func basisAPR(futurePrice, spotPrice, daysToExpiry float64) float64 {
 		return 0
 	}
 	return (futurePrice/spotPrice - 1.0) * (365.0 / daysToExpiry) * 100.0
+}
+
+// smaSeriesDated computes the simple moving average over window, resetting the
+// window whenever adjacent dates are not consecutive calendar days.
+func smaSeriesDated(dates []string, vals []float64, window int) []*float64 {
+	if window <= 0 || len(vals) < window || len(dates) != len(vals) {
+		return nil
+	}
+	out := make([]*float64, len(vals))
+	var (
+		sum      float64
+		runStart int
+		prevDate civil.Date
+		hasPrev  bool
+	)
+	for i, v := range vals {
+		d, err := civil.ParseDate(dates[i])
+		if err != nil || (hasPrev && d != prevDate.AddDays(1)) {
+			sum = v
+			runStart = i
+		} else {
+			sum += v
+			if i-runStart >= window {
+				sum -= vals[i-window]
+			}
+		}
+		prevDate = d
+		hasPrev = err == nil
+		if hasPrev && i-runStart >= window-1 {
+			avg := sum / float64(window)
+			out[i] = &avg
+		}
+	}
+	return out
+}
+
+func mayerSeriesDated(dates []string, closes []float64) []*float64 {
+	sma := smaSeriesDated(dates, closes, 200)
+	if sma == nil {
+		return nil
+	}
+	out := make([]*float64, len(closes))
+	for i, s := range sma {
+		if s != nil && *s > 0 {
+			m := closes[i] / *s
+			out[i] = &m
+		}
+	}
+	return out
+}
+
+func wma200SeriesDated(dates []string, closes []float64) []*float64 {
+	return smaSeriesDated(dates, closes, 1400)
+}
+
+func puellSeriesDated(dates []string, dailyIssuanceUSD []float64) []*float64 {
+	sma := smaSeriesDated(dates, dailyIssuanceUSD, 365)
+	if sma == nil {
+		return nil
+	}
+	out := make([]*float64, len(dailyIssuanceUSD))
+	for i, s := range sma {
+		if s != nil && *s > 0 {
+			p := dailyIssuanceUSD[i] / *s
+			out[i] = &p
+		}
+	}
+	return out
+}
+
+// realizedVolDated computes annualized realized volatility (in %) over window
+// consecutive 1-day log returns, skipping windows that span calendar gaps.
+func realizedVolDated(dates []string, closes []float64, window int) []*float64 {
+	if window <= 1 || len(closes) < window+1 || len(dates) != len(closes) {
+		return nil
+	}
+	logRet := make([]float64, len(closes))
+	valid := make([]bool, len(closes))
+	for i := 1; i < len(closes); i++ {
+		dPrev, err1 := civil.ParseDate(dates[i-1])
+		dCur, err2 := civil.ParseDate(dates[i])
+		if err1 == nil && err2 == nil && dCur == dPrev.AddDays(1) && closes[i] > 0 && closes[i-1] > 0 {
+			logRet[i] = math.Log(closes[i] / closes[i-1])
+			valid[i] = true
+		}
+	}
+	out := make([]*float64, len(closes))
+	ann := math.Sqrt(365.0) * 100.0
+	for i := window; i < len(closes); i++ {
+		allOK := true
+		var sum float64
+		for j := i - window + 1; j <= i; j++ {
+			if !valid[j] {
+				allOK = false
+				break
+			}
+			sum += logRet[j]
+		}
+		if !allOK {
+			continue
+		}
+		mean := sum / float64(window)
+		var sq float64
+		for j := i - window + 1; j <= i; j++ {
+			d := logRet[j] - mean
+			sq += d * d
+		}
+		sd := math.Sqrt(sq / float64(window))
+		rv := sd * ann
+		out[i] = &rv
+	}
+	return out
 }

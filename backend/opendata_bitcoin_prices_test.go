@@ -563,3 +563,113 @@ func TestFloatParsersRejectNonFinite(t *testing.T) {
 		}
 	}
 }
+
+func TestBtcPriceFailureBackoffAndOnSynced(t *testing.T) {
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		w.WriteHeader(http.StatusBadGateway)
+	}))
+	defer srv.Close()
+
+	now := time.Date(2026, 11, 15, 12, 0, 0, 0, time.UTC)
+	store := openTestRiskStore(t)
+	settings := BitcoinConfig{}.settings()
+	syncer := newBtcPriceSyncer(store, settings, func() time.Time { return now })
+	syncer.blockchainURL = srv.URL
+	syncer.coinmetricsURL = srv.URL
+	syncer.coinbaseCandlesURL = srv.URL
+	syncer.krakenOHLCURL = srv.URL
+
+	syncer.touch()
+	syncer.syncOnce(context.Background())
+	firstHits := hits.Load()
+	if firstHits == 0 {
+		t.Fatal("expected initial syncOnce to attempt upstream")
+	}
+
+	// Within 10 minutes of a failed attempt, touchAsync must back off instead of hammering upstream.
+	now = now.Add(5 * time.Minute)
+	syncer.touchAsync()
+	time.Sleep(30 * time.Millisecond)
+	if got := hits.Load(); got != firstHits {
+		t.Fatalf("touchAsync within 10m failure backoff fired upstream: hits=%d, want %d", got, firstHits)
+	}
+
+	// onSynced fires when new rows are written.
+	var synced atomic.Int32
+	syncer.onSynced = func(context.Context) { synced.Add(1) }
+	okSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode([]any{[]float64{float64(time.Date(2026, 11, 14, 0, 0, 0, 0, time.UTC).Unix()), 88000, 90000, 89000, 89500, 1000}})
+	}))
+	defer okSrv.Close()
+	syncer.coinbaseCandlesURL = okSrv.URL
+	syncer.syncOnce(context.Background())
+	if synced.Load() != 1 {
+		t.Fatalf("onSynced count = %d, want 1", synced.Load())
+	}
+}
+
+func TestBtcCoinMetricsBootstrapRejectsCrossHostNextPage(t *testing.T) {
+	var evilHits atomic.Int32
+	evilSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		evilHits.Add(1)
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"data": []map[string]string{{"time": "2010-08-19T00:00:00Z", "PriceUSD": "99999"}},
+		})
+	}))
+	defer evilSrv.Close()
+
+	cmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"data":          []map[string]string{{"time": "2010-08-18T00:00:00Z", "PriceUSD": "0.07"}},
+			"next_page_url": evilSrv.URL + "/steal",
+		})
+	}))
+	defer cmSrv.Close()
+
+	store := openTestRiskStore(t)
+	syncer := newBtcPriceSyncer(store, BitcoinConfig{}.settings(), time.Now)
+	syncer.coinmetricsURL = cmSrv.URL
+	got := syncer.fetchCoinMetricsBootstrap(context.Background())
+	if evilHits.Load() != 0 {
+		t.Fatalf("cross-host next_page_url was followed (%d hits)", evilHits.Load())
+	}
+	if len(got) != 0 {
+		t.Fatalf("got = %+v, want nil when next_page_url is rejected", got)
+	}
+}
+
+func TestDatedIndicatorsResetAcrossCalendarGapsAndStatusMerge(t *testing.T) {
+	dates := []string{"2026-01-01", "2026-01-02", "2026-01-10", "2026-01-11", "2026-01-12"}
+	vals := []float64{100, 110, 120, 130, 140}
+	sma := smaSeriesDated(dates, vals, 3)
+	if sma[2] != nil || sma[3] != nil {
+		t.Fatalf("expected SMA3 nil across 8-day calendar gap, got sma[2]=%v sma[3]=%v", sma[2], sma[3])
+	}
+	if sma[4] == nil || math.Abs(*sma[4]-130) > 1e-9 {
+		t.Fatalf("sma[4] = %v, want 130", sma[4])
+	}
+
+	rv := realizedVolDated(dates, vals, 2)
+	if rv[2] != nil || rv[3] != nil {
+		t.Fatalf("expected realizedVol nil across calendar gap, got rv[2]=%v rv[3]=%v", rv[2], rv[3])
+	}
+	if rv[4] == nil || *rv[4] <= 0 {
+		t.Fatalf("expected positive realizedVol after contiguous window, got %v", rv[4])
+	}
+
+	if got := okxEnvelopeErrCode("50011"); got != "rate_limited" {
+		t.Fatalf("okxEnvelopeErrCode(50011) = %q, want rate_limited", got)
+	}
+
+	a := SourceStatus{ID: "mempool", Status: "ok", AsOf: "2026-01-02T00:00:00Z"}
+	b := SourceStatus{ID: "mempool", Status: "error", Error: "rate_limited", AsOf: "2026-01-01T00:00:00Z"}
+	def := btcProviderDef{ID: "mempool", Label: "mempool.space"}
+	if m1, m2 := mergeBtcSourceStatuses(def, a, b), mergeBtcSourceStatuses(def, b, a); m1.Status != "stale" || m2.Status != "stale" || m1.Error != m2.Error {
+		t.Fatalf("mergeBtcSourceStatuses order-dependent: m1=%+v m2=%+v", m1, m2)
+	}
+	if c1, c2 := combineCGSourceStatus(a, b), combineCGSourceStatus(b, a); c1.Status != "stale" || c2.Status != "stale" || c1.Error != c2.Error {
+		t.Fatalf("combineCGSourceStatus order-dependent: c1=%+v c2=%+v", c1, c2)
+	}
+}

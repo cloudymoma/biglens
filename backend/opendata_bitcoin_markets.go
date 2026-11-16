@@ -499,8 +499,10 @@ func (h *APIHandler) buildMarketsData(ctx context.Context) BtcMarketsData {
 			hyperliquidOIUSD = oi
 		}
 	}
+	var cdeFallbackOIUSD float64
 	if !hasCDEOI && cot != nil && cot.CDEOIBTC > 0 && refPriceUSD > 0 {
 		cdeOIUSD = cot.CDEOIBTC * refPriceUSD
+		cdeFallbackOIUSD = cdeOIUSD
 		hasCDEOI = true
 		totalOIUSD += cdeOIUSD
 		perpOIExclCME += cdeOIUSD
@@ -530,6 +532,17 @@ func (h *APIHandler) buildMarketsData(ctx context.Context) BtcMarketsData {
 				SharePct: (*r.OIUSD / totalOIUSD) * 100.0,
 				Weekly:   r.Weekly,
 				Via:      via,
+			})
+		}
+		if cdeFallbackOIUSD > 0 {
+			oiShares = append(oiShares, BtcOIShare{
+				Venue:    "coinbase",
+				Kind:     "cex_us",
+				OIUSD:    cdeFallbackOIUSD,
+				OIBTC:    cot.CDEOIBTC,
+				SharePct: (cdeFallbackOIUSD / totalOIUSD) * 100.0,
+				Weekly:   true,
+				Via:      "cftc",
 			})
 		}
 		sort.Slice(oiShares, func(i, j int) bool {
@@ -592,11 +605,13 @@ func (h *APIHandler) buildMarketsData(ctx context.Context) BtcMarketsData {
 	if s.prices != nil {
 		priceRows := s.prices.rows("", "")
 		if len(priceRows) >= 31 {
+			dates := make([]string, len(priceRows))
 			closes := make([]float64, len(priceRows))
 			for i, pr := range priceRows {
+				dates[i] = pr.Day
 				closes[i] = pr.Close
 			}
-			if rvs := realizedVol(closes, 30); len(rvs) > 0 && rvs[len(rvs)-1] != nil {
+			if rvs := realizedVolDated(dates, closes, 30); len(rvs) > 0 && rvs[len(rvs)-1] != nil {
 				rv30Ptr = rvs[len(rvs)-1]
 			}
 		}
@@ -665,8 +680,13 @@ func combineCGSourceStatus(parts ...SourceStatus) SourceStatus {
 		Status:  "ok",
 		License: "attribution required",
 	}
-	var anyOK, anyStale, allDisabled bool
-	allDisabled = true
+	var (
+		anyOK        bool
+		anyStale     bool
+		firstErrCode string
+		firstErrMsg  string
+		allDisabled  = true
+	)
 	for _, p := range parts {
 		if p.ID == "" {
 			continue
@@ -682,15 +702,15 @@ func combineCGSourceStatus(parts ...SourceStatus) SourceStatus {
 			anyOK = true
 		case "stale":
 			anyStale = true
-			if out.Error == "" {
-				out.Error = p.Error
+			if firstErrMsg == "" {
+				firstErrMsg = p.Error
 			}
 		case "rate_limited", "geo_blocked", "error":
-			if out.Error == "" {
-				out.Error = p.Error
+			if firstErrCode == "" {
+				firstErrCode = p.Status
 			}
-			if !anyOK && !anyStale {
-				out.Status = p.Status
+			if firstErrMsg == "" {
+				firstErrMsg = p.Error
 			}
 		}
 	}
@@ -698,12 +718,18 @@ func combineCGSourceStatus(parts ...SourceStatus) SourceStatus {
 		out.Status = "disabled"
 		return out
 	}
-	if anyStale {
+	if anyStale || (anyOK && firstErrCode != "") {
 		out.Status = "stale"
+		out.Error = firstErrMsg
 		return out
 	}
-	if anyOK && out.Error == "" {
+	if anyOK {
 		out.Status = "ok"
+		return out
+	}
+	if firstErrCode != "" {
+		out.Status = firstErrCode
+		out.Error = firstErrMsg
 	}
 	return out
 }

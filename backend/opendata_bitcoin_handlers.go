@@ -348,15 +348,20 @@ func (h *APIHandler) BitcoinLive(w http.ResponseWriter, r *http.Request) {
 		out.PriceUSD = &p
 		out.Change24hPct = st.Change24hPct
 	} else if s.providerEnabled("mempool") {
-		if mp, code := fetchMempoolBTCPrice(ctx); code == "" && mp != nil {
+		v, _ := h.btcCachedSource(ctx, "opendata:bitcoin:live:mempool_price", btcLiveStatsTTL, "mempool", func(c context.Context) (any, string) {
+			return fetchMempoolBTCPrice(c)
+		})
+		if mp, ok := v.(*float64); ok && mp != nil {
 			out.PriceUSD = mp
 		}
 	}
 
-	if memRaw != nil && memErr == nil {
-		s.lastGood.Set("opendata:bitcoin:live:memraw", memRaw, out.AsOf)
-	} else if prev, _, ok := s.lastGood.Get("opendata:bitcoin:live:memraw"); ok {
-		memRaw, _ = prev.(*btcLiveRaw)
+	if s.providerEnabled("mempool") {
+		if memRaw != nil && memErr == nil {
+			s.lastGood.Set("opendata:bitcoin:live:memraw", memRaw, out.AsOf)
+		} else if prev, _, ok := s.lastGood.Get("opendata:bitcoin:live:memraw"); ok {
+			memRaw, _ = prev.(*btcLiveRaw)
+		}
 	}
 
 	var tipHeight int64
@@ -585,15 +590,20 @@ func (h *APIHandler) BitcoinFees(w http.ResponseWriter, r *http.Request) {
 		p := st.PriceUSD
 		priceUSD = &p
 	} else if s.providerEnabled("mempool") {
-		if mp, code := fetchMempoolBTCPrice(ctx); code == "" && mp != nil {
+		v, _ := h.btcCachedSource(ctx, "opendata:bitcoin:live:mempool_price", btcLiveStatsTTL, "mempool", func(c context.Context) (any, string) {
+			return fetchMempoolBTCPrice(c)
+		})
+		if mp, ok := v.(*float64); ok && mp != nil {
 			priceUSD = mp
 		}
 	}
 
-	if memRaw != nil && memErr == nil {
-		s.lastGood.Set("opendata:bitcoin:live:memraw", memRaw, now.Format(time.RFC3339))
-	} else if prev, _, ok := s.lastGood.Get("opendata:bitcoin:live:memraw"); ok {
-		memRaw, _ = prev.(*btcLiveRaw)
+	if s.providerEnabled("mempool") {
+		if memRaw != nil && memErr == nil {
+			s.lastGood.Set("opendata:bitcoin:live:memraw", memRaw, now.Format(time.RFC3339))
+		} else if prev, _, ok := s.lastGood.Get("opendata:bitcoin:live:memraw"); ok {
+			memRaw, _ = prev.(*btcLiveRaw)
+		}
 	}
 
 	var fastest, halfHour, economy, blocksToClear float64
@@ -781,6 +791,7 @@ func (h *APIHandler) BitcoinOnchainHolders(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	s := h.btc
+	s.prices.touchAsync()
 	days := parseBtcDaysParam(r, 90)
 	now := s.now().UTC()
 	to := now.Format("2006-01-02")

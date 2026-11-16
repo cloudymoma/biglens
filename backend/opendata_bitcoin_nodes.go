@@ -175,7 +175,7 @@ func aggregateBitnodes(snap *btcBitnodesSnapshot) btcNodeAgg {
 
 func sortedNodeBuckets(counts map[string]int64, denom int64, maxItems int) []BtcNodeBucket {
 	if len(counts) == 0 || denom <= 0 {
-		return nil
+		return []BtcNodeBucket{}
 	}
 	out := make([]BtcNodeBucket, 0, len(counts))
 	for label, c := range counts {
@@ -327,6 +327,12 @@ func computeNodeDistribution(agg btcNodeAgg, geoByIP map[netip.Addr]geoHit) BtcN
 	if denom > 0 {
 		cloudSharePct = float64(cloudCount) / float64(denom) * 100.0
 	}
+	geoDenom := denom
+	geoCovPct := clearnetCovPct
+	if len(geoByIP) == 0 {
+		geoDenom = 0
+		geoCovPct = 0
+	}
 
 	return BtcNodes{
 		AsOf:         agg.AsOf,
@@ -340,30 +346,30 @@ func computeNodeDistribution(agg btcNodeAgg, geoByIP map[netip.Addr]geoHit) BtcN
 		ASNs:         asnRows,
 		CloudShare: BtcConcentrationMetric{
 			Value:       cloudSharePct,
-			Denominator: denom,
+			Denominator: geoDenom,
 			Unit:        "clearnet nodes",
-			CoveragePct: clearnetCovPct,
+			CoveragePct: geoCovPct,
 			Method:      "DB-IP ASN (named cloud/hosting ASN list)",
 		},
 		ASNNakamoto: BtcConcentrationMetric{
 			Value:       float64(nakamoto(asnShareMap, "Unknown")),
-			Denominator: denom,
+			Denominator: geoDenom,
 			Unit:        "clearnet nodes",
-			CoveragePct: clearnetCovPct,
+			CoveragePct: geoCovPct,
 			Method:      "DB-IP ASN",
 		},
 		CountryNakamoto: BtcConcentrationMetric{
 			Value:       float64(nakamoto(countryShareMap, "Unknown")),
-			Denominator: denom,
+			Denominator: geoDenom,
 			Unit:        "clearnet nodes",
-			CoveragePct: clearnetCovPct,
+			CoveragePct: geoCovPct,
 			Method:      "DB-IP country",
 		},
 		ASNHHI: BtcConcentrationMetric{
 			Value:       hhi(asnShareMap),
-			Denominator: denom,
+			Denominator: geoDenom,
 			Unit:        "clearnet nodes",
-			CoveragePct: clearnetCovPct,
+			CoveragePct: geoCovPct,
 			Method:      "DB-IP ASN Σ(share%²)",
 		},
 		Unresolved:  unresolved,

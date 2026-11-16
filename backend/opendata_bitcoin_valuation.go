@@ -7,6 +7,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"cloud.google.com/go/civil"
 )
 
 var btcAlternativeMeFnGURL = "https://api.alternative.me/fng/?limit=365"
@@ -194,9 +196,9 @@ func (h *APIHandler) buildBitcoinValuation(ctx context.Context, rangeKey string,
 		}
 	}
 
-	sma200 := smaSeries(closes, 200)
-	wma200 := wma200Series(closes)
-	mayer := mayerSeries(closes)
+	sma200 := smaSeriesDated(dates, closes, 200)
+	wma200 := wma200SeriesDated(dates, closes)
+	mayer := mayerSeriesDated(dates, closes)
 	drawdown := drawdownSeries(closes)
 	cycles := halvingOverlay(dates, closes)
 	if cycles == nil {
@@ -207,8 +209,12 @@ func (h *APIHandler) buildBitcoinValuation(ctx context.Context, rangeKey string,
 	if wma200 != nil {
 		for i := 28; i < n; i++ {
 			if wma200[i] != nil && wma200[i-28] != nil && *wma200[i-28] > 0 {
-				pct := (*wma200[i]/(*wma200[i-28]) - 1.0) * 100.0
-				wma200Monthly[i] = &pct
+				dCur, err1 := civil.ParseDate(dates[i])
+				dPrev, err2 := civil.ParseDate(dates[i-28])
+				if err1 == nil && err2 == nil && dCur == dPrev.AddDays(28) {
+					pct := (*wma200[i]/(*wma200[i-28]) - 1.0) * 100.0
+					wma200Monthly[i] = &pct
+				}
 			}
 		}
 	}
@@ -226,6 +232,7 @@ func (h *APIHandler) buildBitcoinValuation(ctx context.Context, rangeKey string,
 	fullSeries := make([]BtcValuationPoint, n)
 	var mayerSince2011 []float64
 	var cmIssIdx []int
+	var cmIssDates []string
 	var cmIssUSD []float64
 
 	for i := 0; i < n; i++ {
@@ -253,13 +260,14 @@ func (h *APIHandler) buildBitcoinValuation(ctx context.Context, rangeKey string,
 			pt.CMMVRV = cm.CapMVRVCur
 			if cm.IssTotNtv != nil && *cm.IssTotNtv > 0 {
 				cmIssIdx = append(cmIssIdx, i)
+				cmIssDates = append(cmIssDates, dates[i])
 				cmIssUSD = append(cmIssUSD, *cm.IssTotNtv*closes[i])
 			}
 		}
 		fullSeries[i] = pt
 	}
 
-	if puellCM := puellSeries(cmIssUSD); puellCM != nil {
+	if puellCM := puellSeriesDated(cmIssDates, cmIssUSD); puellCM != nil {
 		for k, idx := range cmIssIdx {
 			fullSeries[idx].PuellCM = puellCM[k]
 		}
@@ -278,14 +286,16 @@ func (h *APIHandler) buildBitcoinValuation(ctx context.Context, rangeKey string,
 				ocByDate[oc.Date] = oc
 			}
 			var chainIdx []int
+			var chainDates []string
 			var chainIssUSD []float64
 			for i, d := range dates {
 				if oc, ok := ocByDate[d]; ok && oc.ScheduledIssuanceSats > 0 {
 					chainIdx = append(chainIdx, i)
+					chainDates = append(chainDates, d)
 					chainIssUSD = append(chainIssUSD, (float64(oc.ScheduledIssuanceSats)/1e8)*closes[i])
 				}
 			}
-			if puellChain := puellSeries(chainIssUSD); puellChain != nil {
+			if puellChain := puellSeriesDated(chainDates, chainIssUSD); puellChain != nil {
 				for k, idx := range chainIdx {
 					fullSeries[idx].PuellChain = puellChain[k]
 				}

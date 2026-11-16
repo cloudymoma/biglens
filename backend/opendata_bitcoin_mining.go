@@ -724,33 +724,56 @@ func mergeBtcSourceStatuses(meta btcProviderDef, statuses ...SourceStatus) Sourc
 		Status:  "disabled",
 		License: meta.License,
 	}
+	var (
+		anyOK        bool
+		anyStale     bool
+		firstErrCode string
+		firstErrMsg  string
+		allDisabled  = true
+	)
 	for _, st := range statuses {
 		if st.ID == "" {
 			continue
 		}
-		if st.Status == "disabled" {
-			out.Status = "disabled"
-			continue
+		if st.Status != "disabled" {
+			allDisabled = false
 		}
-		if st.Status == "ok" && out.Status != "stale" && out.Status != "error" && out.Status != "rate_limited" && out.Status != "geo_blocked" {
-			out.Status = "ok"
-			if st.AsOf > out.AsOf {
-				out.AsOf = st.AsOf
+		if st.AsOf > out.AsOf {
+			out.AsOf = st.AsOf
+		}
+		switch st.Status {
+		case "ok":
+			anyOK = true
+		case "stale":
+			anyStale = true
+			if firstErrMsg == "" {
+				firstErrMsg = st.Error
 			}
-		} else if st.Status == "stale" && out.Status != "error" {
-			out.Status = "stale"
-			if st.AsOf != "" {
-				out.AsOf = st.AsOf
+		case "error", "rate_limited", "geo_blocked":
+			if firstErrCode == "" {
+				firstErrCode = st.Status
 			}
-			if st.Error != "" {
-				out.Error = st.Error
-			}
-		} else if st.Status == "error" || st.Status == "rate_limited" || st.Status == "geo_blocked" {
-			if out.Status != "ok" && out.Status != "stale" {
-				out.Status = st.Status
-				out.Error = st.Error
+			if firstErrMsg == "" {
+				firstErrMsg = st.Error
 			}
 		}
+	}
+	if allDisabled {
+		out.Status = "disabled"
+		return out
+	}
+	if anyStale || (anyOK && firstErrCode != "") {
+		out.Status = "stale"
+		out.Error = firstErrMsg
+		return out
+	}
+	if anyOK {
+		out.Status = "ok"
+		return out
+	}
+	if firstErrCode != "" {
+		out.Status = firstErrCode
+		out.Error = firstErrMsg
 	}
 	return out
 }

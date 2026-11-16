@@ -139,14 +139,23 @@ func main() {
 		if api.btc.settings.Jobs && api.btc.settings.BaselineAllowUI && rstore != nil {
 			api.btc.starter = newBtcBaselineRunner(rstore, api.btc.settings, bqBaselineSource{bq: bq}, time.Now)
 		}
-		go runAddressRiskSync(ctx, time.Hour, api.btc.prices.syncOnce, mktSnap.syncOnce, api.btc.nodes.hourlyTick)
+		localBtcJobs := []func(context.Context){api.btc.prices.syncOnce, mktSnap.syncOnce, api.btc.nodes.hourlyTick}
 		if rstore != nil && bq != nil {
 			api.btc.bqRunner = newBtcBQRunnerFromClient(api.btc.settings, rstore, bq, api.btc.prices)
+			if api.btc.bqRunner != nil && api.btc.bqRunner.maint != nil {
+				api.btc.prices.onSynced = api.btc.bqRunner.maint.runOnce
+				if !api.btc.settings.Jobs {
+					// Holder maintenance is 100% local SQLite math (no BigQuery), so
+					// keep running it hourly in manual mode to unblock price-gated rows.
+					localBtcJobs = append(localBtcJobs, api.btc.bqRunner.maint.runOnce)
+				}
+			}
 			api.btc.bqRunner.recoverStaleOnce(ctx)
 			if bqJobs := api.btc.bqRunner.scheduledJobs(); len(bqJobs) > 0 {
 				go runAddressRiskSync(ctx, time.Hour, bqJobs...)
 			}
 		}
+		go runAddressRiskSync(ctx, time.Hour, localBtcJobs...)
 	}
 	gasCfg := cfg.CryptoGas.withDefaults()
 	api.risk = newAddressRiskService(rstore, cfg.AddressRisk.rpcURLs())

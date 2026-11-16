@@ -16,12 +16,14 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 )
 
 var (
-	btcDBIPBaseURL      = "https://download.db-ip.com/free"
-	btcDBIPMinRows      = 50
-	btcDBIPMaxBodyBytes = int64(32 << 20) // 32 MiB cap per .csv.gz file
+	btcDBIPBaseURL              = "https://download.db-ip.com/free"
+	btcDBIPMinRows              = 50
+	btcDBIPMaxBodyBytes         = int64(32 << 20)  // 32 MiB cap per .csv.gz file
+	btcDBIPMaxDecompressedBytes = int64(256 << 20) // 256 MiB decompressed cap per stream
 )
 
 type geoHit struct {
@@ -106,7 +108,7 @@ func streamDBIPCountryGz(path string) iter.Seq[dbipRangeRow] {
 			return
 		}
 		defer gz.Close()
-		cr := csv.NewReader(gz)
+		cr := csv.NewReader(io.LimitReader(gz, btcDBIPMaxDecompressedBytes))
 		cr.FieldsPerRecord = -1
 		cr.ReuseRecord = true
 		var parseErrs int
@@ -159,7 +161,7 @@ func streamDBIPASNGz(path string) iter.Seq[dbipRangeRow] {
 			return
 		}
 		defer gz.Close()
-		cr := csv.NewReader(gz)
+		cr := csv.NewReader(io.LimitReader(gz, btcDBIPMaxDecompressedBytes))
 		cr.FieldsPerRecord = -1
 		cr.ReuseRecord = true
 		var parseErrs int
@@ -225,7 +227,8 @@ func validateDBIPGzFile(path string, minCols int, minRows int) error {
 		return err
 	}
 	defer gz.Close()
-	cr := csv.NewReader(gz)
+	lr := &io.LimitedReader{R: gz, N: btcDBIPMaxDecompressedBytes + 1}
+	cr := csv.NewReader(lr)
 	cr.FieldsPerRecord = -1
 	cr.ReuseRecord = true
 	rows := 0
@@ -245,6 +248,12 @@ func validateDBIPGzFile(path string, minCols int, minRows int) error {
 	if rows < minRows {
 		return fmt.Errorf("dbip row count = %d, want >= %d", rows, minRows)
 	}
+	if _, err := io.Copy(io.Discard, lr); err != nil {
+		return err
+	}
+	if lr.N <= 0 {
+		return fmt.Errorf("dbip decompressed size exceeds limit (%d bytes)", btcDBIPMaxDecompressedBytes)
+	}
 	return nil
 }
 
@@ -259,6 +268,10 @@ func latestExistingDBIPFile(geoDir, kind string) string {
 }
 
 func ensureSingleDBIPFile(ctx context.Context, geoDir, kind, month string, minCols int) (string, error) {
+	return ensureSingleDBIPFileWithFallback(ctx, geoDir, kind, month, minCols, true)
+}
+
+func ensureSingleDBIPFileWithFallback(ctx context.Context, geoDir, kind, month string, minCols int, allowPrevMonth bool) (string, error) {
 	if err := os.MkdirAll(geoDir, 0o755); err != nil {
 		return "", err
 	}
@@ -288,6 +301,12 @@ func ensureSingleDBIPFile(ctx context.Context, geoDir, kind, month string, minCo
 	if resp.StatusCode != http.StatusOK {
 		if prev := latestExistingDBIPFile(geoDir, kind); prev != "" {
 			return prev, nil
+		}
+		if allowPrevMonth && resp.StatusCode == http.StatusNotFound {
+			if t, pErr := time.Parse("2006-01", month); pErr == nil {
+				prevMonth := t.AddDate(0, -1, 0).Format("2006-01")
+				return ensureSingleDBIPFileWithFallback(ctx, geoDir, kind, prevMonth, minCols, false)
+			}
 		}
 		return "", fmt.Errorf("dbip %s status %d", kind, resp.StatusCode)
 	}
