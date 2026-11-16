@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -181,6 +182,7 @@ func stableEthLogsSQL() string {
 	topics := strings.Join([]string{
 		"'" + topicUSDTIssue + "'",
 		"'" + topicUSDTRedeem + "'",
+		"'" + topicUSDTDestroyedBlackFunds + "'",
 		"'" + topicUSDTDeprecate + "'",
 		"'" + topicUSDTParams + "'",
 		"'" + topicStablePause + "'",
@@ -219,6 +221,7 @@ func stableTronSQL() string {
 		"'" + topicERC20Transfer + "'",
 		"'" + topicUSDTIssue + "'",
 		"'" + topicUSDTRedeem + "'",
+		"'" + topicUSDTDestroyedBlackFunds + "'",
 		"'" + topicUSDTDeprecate + "'",
 		"'" + topicUSDTParams + "'",
 		"'" + topicStablePause + "'",
@@ -610,8 +613,8 @@ func (j *stableEthJob) Run(ctx context.Context, start, end civil.Date, maxBytes 
 		return dailyResult{}, billedA, err
 	}
 	rem := maxBytes - billedA
-	if rem < 1<<20 {
-		rem = maxBytes
+	if rem <= 0 {
+		return dailyResult{}, billedA, errBtcOverBudget
 	}
 	rowsB, billedB, err := j.src.FetchLogs(ctx, start, end, rem)
 	totalBilled := billedA + billedB
@@ -649,9 +652,10 @@ func (j *stableEthJob) Run(ctx context.Context, start, end civil.Date, maxBytes 
 			MintedRaw:     r.MintedRaw,
 			BurnedRaw:     r.BurnedRaw,
 		}
-		if asset == "usdt" {
-			// On Ethereum, USDT mints/burns are Issue/Redeem events without a Transfer from/to 0x0 (§10.2).
+		if row.MintedRaw == "" {
 			row.MintedRaw = "0"
+		}
+		if row.BurnedRaw == "" {
 			row.BurnedRaw = "0"
 		}
 		dailyMap[key] = row
@@ -692,6 +696,7 @@ func (j *stableEthJob) Run(ctx context.Context, start, end civil.Date, maxBytes 
 
 	usdtIssued := map[string]*big.Int{}
 	usdtRedeemed := map[string]*big.Int{}
+	usdtDestroyed := map[string]*big.Int{}
 	var supplyEvents []StableSupplyEvent
 	var controlEvents []stableControlEvent
 
@@ -702,14 +707,36 @@ func (j *stableEthJob) Run(ctx context.Context, start, end civil.Date, maxBytes 
 		}
 		t0 := strings.ToLower(lg.Topic0)
 		switch t0 {
-		case topicUSDTIssue, topicUSDTRedeem, topicFiatTokenMint, topicFiatTokenBurn:
-			amtBig, ok := stableDecodeUint256Word(lg.Data, 0)
-			if !ok {
+		case topicUSDTIssue, topicUSDTRedeem, topicUSDTDestroyedBlackFunds, topicFiatTokenMint, topicFiatTokenBurn:
+			var amtBig *big.Int
+			var amtOK bool
+			var kind, actor string
+			if t0 == topicUSDTDestroyedBlackFunds {
+				kind = "burn"
+				if lg.Topic1 != "" {
+					actor = stableDecodeAddrWord("eth", lg.Topic1)
+					amtBig, amtOK = stableDecodeUint256Word(lg.Data, 0)
+				} else {
+					rawHex := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(lg.Data)), "0x")
+					if len(rawHex) >= 64 {
+						actor = stableDecodeAddrWord("eth", rawHex[:64])
+					}
+					amtBig, amtOK = stableDecodeUint256Word(lg.Data, 1)
+				}
+				if amtOK {
+					if usdtDestroyed[lg.Day] == nil {
+						usdtDestroyed[lg.Day] = new(big.Int)
+					}
+					usdtDestroyed[lg.Day].Add(usdtDestroyed[lg.Day], amtBig)
+				}
+			} else {
+				amtBig, amtOK = stableDecodeUint256Word(lg.Data, 0)
+			}
+			if !amtOK {
 				return dailyResult{}, totalBilled, fmt.Errorf("stable_eth log %s:%d: bad supply amount %q", lg.TxHash, lg.LogIndex, lg.Data)
 			}
 			amtRaw := amtBig.String()
 			amtNat, _ := stableRawToNative6(amtRaw)
-			var kind, actor string
 			switch t0 {
 			case topicUSDTIssue:
 				kind = "issue"
@@ -752,14 +779,30 @@ func (j *stableEthJob) Run(ctx context.Context, start, end civil.Date, maxBytes 
 		}
 	}
 
-	for day, sum := range usdtIssued {
-		if row, ok := dailyMap[day+"|usdt"]; ok {
-			row.MintedRaw = sum.String()
+	parseEthBig := func(s string) *big.Int {
+		s = strings.TrimSpace(s)
+		if z, ok := new(big.Int).SetString(s, 10); ok {
+			return z
 		}
+		return big.NewInt(0)
 	}
-	for day, sum := range usdtRedeemed {
-		if row, ok := dailyMap[day+"|usdt"]; ok {
-			row.BurnedRaw = sum.String()
+	for _, d := range days {
+		row, ok := dailyMap[d+"|usdt"]
+		if !ok {
+			continue
+		}
+		if sum := usdtIssued[d]; sum != nil {
+			row.MintedRaw = new(big.Int).Add(parseEthBig(row.MintedRaw), sum).String()
+		}
+		if usdtRedeemed[d] != nil || usdtDestroyed[d] != nil {
+			b := parseEthBig(row.BurnedRaw)
+			if usdtRedeemed[d] != nil {
+				b.Add(b, usdtRedeemed[d])
+			}
+			if usdtDestroyed[d] != nil {
+				b.Add(b, usdtDestroyed[d])
+			}
+			row.BurnedRaw = b.String()
 		}
 	}
 
@@ -792,33 +835,7 @@ func (j *stableEthJob) Store(ctx context.Context, s *riskStore, r dailyResult, n
 	for i := range p.daily {
 		p.daily[i].SyncedAt = now
 	}
-	if err := s.upsertStableOnchainDaily(ctx, p.daily); err != nil {
-		return err
-	}
-	if len(p.daily) > 0 {
-		minDay, maxDay := p.daily[0].Day, p.daily[len(p.daily)-1].Day
-		for _, d := range p.daily {
-			if d.Day < minDay {
-				minDay = d.Day
-			}
-			if d.Day > maxDay {
-				maxDay = d.Day
-			}
-		}
-		if err := s.replaceStableLargeTransfers(ctx, "eth", minDay, maxDay, p.largeTransfers); err != nil {
-			return err
-		}
-	}
-	if err := s.insertStableSupplyEvents(ctx, p.supplyEvents); err != nil {
-		return err
-	}
-	if err := s.insertStableBQControlEvents(ctx, p.controlEvents); err != nil {
-		return err
-	}
-	if err := ensureSyncRow(ctx, s.db, stableEthJobID); err != nil {
-		return err
-	}
-	return updateSyncWatermarksTx(ctx, s.db, stableEthJobID, newFrom, cursor, r.Rows, now)
+	return s.saveStableBQJobPayload(ctx, stableEthJobID, p, newFrom, cursor, r.Rows, now)
 }
 
 type stableTronJob struct {
@@ -911,31 +928,55 @@ func (j *stableTronJob) Run(ctx context.Context, start, end civil.Date, maxBytes
 
 	issuedByDay := map[string]*big.Int{}
 	redeemedByDay := map[string]*big.Int{}
+	destroyedByDay := map[string]*big.Int{}
 	var supplyEvents []StableSupplyEvent
 	var controlEvents []stableControlEvent
 
 	for _, lg := range rowsB {
 		t0 := strings.ToLower(lg.Topic0)
 		switch t0 {
-		case topicUSDTIssue, topicUSDTRedeem:
-			amtBig, ok := stableDecodeUint256Word(lg.Data, 0)
+		case topicUSDTIssue, topicUSDTRedeem, topicUSDTDestroyedBlackFunds:
+			var amtBig *big.Int
+			var ok bool
+			var kind, actor string
+			if t0 == topicUSDTDestroyedBlackFunds {
+				kind = "burn"
+				if lg.Topic1 != "" {
+					actor = stableDecodeAddrWord("tron", lg.Topic1)
+					amtBig, ok = stableDecodeUint256Word(lg.Data, 0)
+				} else {
+					rawHex := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(lg.Data)), "0x")
+					if len(rawHex) >= 64 {
+						actor = stableDecodeAddrWord("tron", rawHex[:64])
+					}
+					amtBig, ok = stableDecodeUint256Word(lg.Data, 1)
+				}
+			} else {
+				amtBig, ok = stableDecodeUint256Word(lg.Data, 0)
+			}
 			if !ok {
-				return dailyResult{}, totalBilled, fmt.Errorf("stable_tron log %s:%d: bad Issue/Redeem data %q", lg.TxHash, lg.LogIndex, lg.Data)
+				return dailyResult{}, totalBilled, fmt.Errorf("stable_tron log %s:%d: bad supply event data %q", lg.TxHash, lg.LogIndex, lg.Data)
 			}
 			amtRaw := amtBig.String()
 			amtNat, _ := stableRawToNative6(amtRaw)
-			kind := "issue"
-			if t0 == topicUSDTIssue {
+			switch t0 {
+			case topicUSDTIssue:
+				kind = "issue"
 				if issuedByDay[lg.Day] == nil {
 					issuedByDay[lg.Day] = new(big.Int)
 				}
 				issuedByDay[lg.Day].Add(issuedByDay[lg.Day], amtBig)
-			} else {
+			case topicUSDTRedeem:
 				kind = "redeem"
 				if redeemedByDay[lg.Day] == nil {
 					redeemedByDay[lg.Day] = new(big.Int)
 				}
 				redeemedByDay[lg.Day].Add(redeemedByDay[lg.Day], amtBig)
+			case topicUSDTDestroyedBlackFunds:
+				if destroyedByDay[lg.Day] == nil {
+					destroyedByDay[lg.Day] = new(big.Int)
+				}
+				destroyedByDay[lg.Day].Add(destroyedByDay[lg.Day], amtBig)
 			}
 			supplyEvents = append(supplyEvents, StableSupplyEvent{
 				Day:          lg.Day,
@@ -947,6 +988,7 @@ func (j *stableTronJob) Run(ctx context.Context, start, end civil.Date, maxBytes
 				Kind:         kind,
 				AmountRaw:    amtRaw,
 				AmountNative: amtNat,
+				Actor:        actor,
 			})
 		default:
 			if ce := stableDecodeControlLog("usdt", "tron", lg.TxHash, lg.TS, t0, lg.Topic1, lg.Topic2, lg.Data); ce != nil {
@@ -955,7 +997,8 @@ func (j *stableTronJob) Run(ctx context.Context, start, end civil.Date, maxBytes
 		}
 	}
 
-	// Reconcile TRON Issue/Redeem events against Transfer(0x0) minted_raw/burned_raw (§10.3, Appendix E.2).
+	// Reconcile TRON Issue/Redeem events against Transfer(0x0) minted_raw/burned_raw (§10.3, Appendix E.2),
+	// then include DestroyedBlackFunds burns (which decrement _totalSupply without emitting Transfer(..., 0x0)).
 	parseBigZero := func(s string) *big.Int {
 		s = strings.TrimSpace(s)
 		if s == "" {
@@ -988,6 +1031,9 @@ func (j *stableTronJob) Run(ctx context.Context, start, end civil.Date, maxBytes
 					d, mintedTransfer.String(), burnedTransfer.String(), issuedLog.String(), redeemedLog.String()),
 			}
 		}
+		if destroyed := destroyedByDay[d]; destroyed != nil {
+			row.BurnedRaw = new(big.Int).Add(burnedTransfer, destroyed).String()
+		}
 		daily = append(daily, *row)
 	}
 
@@ -1011,33 +1057,7 @@ func (j *stableTronJob) Store(ctx context.Context, s *riskStore, r dailyResult, 
 	for i := range p.daily {
 		p.daily[i].SyncedAt = now
 	}
-	if err := s.upsertStableOnchainDaily(ctx, p.daily); err != nil {
-		return err
-	}
-	if len(p.daily) > 0 {
-		minDay, maxDay := p.daily[0].Day, p.daily[len(p.daily)-1].Day
-		for _, d := range p.daily {
-			if d.Day < minDay {
-				minDay = d.Day
-			}
-			if d.Day > maxDay {
-				maxDay = d.Day
-			}
-		}
-		if err := s.replaceStableLargeTransfers(ctx, "tron", minDay, maxDay, p.largeTransfers); err != nil {
-			return err
-		}
-	}
-	if err := s.insertStableSupplyEvents(ctx, p.supplyEvents); err != nil {
-		return err
-	}
-	if err := s.insertStableBQControlEvents(ctx, p.controlEvents); err != nil {
-		return err
-	}
-	if err := ensureSyncRow(ctx, s.db, stableTronJobID); err != nil {
-		return err
-	}
-	return updateSyncWatermarksTx(ctx, s.db, stableTronJobID, newFrom, cursor, r.Rows, now)
+	return s.saveStableBQJobPayload(ctx, stableTronJobID, p, newFrom, cursor, r.Rows, now)
 }
 
 // --- Stop flags, failure policy, CLI resume and job runner ---
@@ -1503,6 +1523,9 @@ func (r *stableBQRunner) executeSync(ctx context.Context, job, trigger string) {
 	if r == nil {
 		return
 	}
+	if job == stableTronJobID && !r.settings.Tron {
+		return
+	}
 	syncer, ok := r.syncers[job]
 	if !ok || syncer == nil {
 		return
@@ -1632,11 +1655,16 @@ func (r *stableBQRunner) scheduledJobs() []func(context.Context) {
 	return out
 }
 
+var errStableTronDisabled = errors.New("stable_tron job is disabled in configuration")
+
 // estimate dry-runs the exact window that `job` would fetch next without
 // starting any billed query (no Ready and no Run calls).
 func (r *stableBQRunner) estimate(ctx context.Context, job string) (StableBQEstimateResponse, error) {
 	if r == nil || r.store == nil {
 		return StableBQEstimateResponse{}, fmt.Errorf("runner unavailable")
+	}
+	if job == stableTronJobID && !r.settings.Tron {
+		return StableBQEstimateResponse{}, errStableTronDisabled
 	}
 	syncer, ok := r.syncers[job]
 	if !ok || syncer == nil || syncer.job == nil {
@@ -1696,11 +1724,15 @@ func (r *stableBQRunner) estimate(ctx context.Context, job string) (StableBQEsti
 		return StableBQEstimateResponse{}, err
 	}
 	fitsHardCap := syncer.hardCapBytes <= 0 || estBytes <= syncer.hardCapBytes
+	needed := estBytes
+	if syncer.dryRunSizedCap {
+		needed = dryRunSizedReservation(estBytes, syncer.hardCapBytes)
+	}
 	out.WindowFrom = start.String()
 	out.WindowTo = end.AddDays(-1).String()
 	out.EstimatedBytes = estBytes
 	out.EstimatedUSD = bytesToUSD(estBytes)
-	out.FitsBudget = fitsHardCap && estBytes <= bSt.RemainingBytes
+	out.FitsBudget = fitsHardCap && needed <= bSt.RemainingBytes
 	return out, nil
 }
 
@@ -1986,6 +2018,10 @@ func (h *APIHandler) StablecoinBQEstimate(w http.ResponseWriter, r *http.Request
 	defer cancel()
 	est, err := runner.estimate(ctx, job)
 	if err != nil {
+		if errors.Is(err, errStableTronDisabled) {
+			writeError(w, err.Error(), http.StatusConflict)
+			return
+		}
 		slog.Warn("stablecoin bigquery estimate failed", "job", job, "error", err)
 		writeError(w, "dry-run estimate failed", http.StatusBadGateway)
 		return
@@ -2059,6 +2095,10 @@ func (h *APIHandler) StablecoinBQRun(w http.ResponseWriter, r *http.Request) {
 	est, err := runner.estimate(ctx, job)
 	if err != nil {
 		abortRunning()
+		if errors.Is(err, errStableTronDisabled) {
+			writeError(w, err.Error(), http.StatusConflict)
+			return
+		}
 		slog.Warn("stablecoin bigquery run preflight estimate failed", "job", job, "error", err)
 		writeError(w, "dry-run estimate failed", http.StatusBadGateway)
 		return

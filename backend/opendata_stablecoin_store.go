@@ -1047,6 +1047,123 @@ func (s *riskStore) insertStableBQControlEvents(ctx context.Context, events []st
 	return tx.Commit()
 }
 
+// saveStableBQJobPayload atomically persists one BigQuery job run's daily
+// rollups, top transfers, supply events, control events, and sync watermarks
+// under a detached bounded context so expiring query timeouts cannot corrupt
+// partial SQLite state.
+func (s *riskStore) saveStableBQJobPayload(ctx context.Context, jobID string, p stableJobPayload, newFrom, cursor string, rows int, now time.Time) error {
+	saveCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+	defer cancel()
+	if err := s.ensureStableSchema(saveCtx); err != nil {
+		return err
+	}
+	tx, err := s.db.BeginTx(saveCtx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+
+	if len(p.daily) > 0 {
+		stmt, err := tx.PrepareContext(saveCtx, `
+INSERT INTO stable_onchain_daily (
+  day, asset, chain, transfers, zero_value, volume_raw, senders, receivers,
+  ge_1m_count, ge_1m_volume_raw, minted_raw, burned_raw, synced_at
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+ON CONFLICT(day, asset, chain) DO UPDATE SET
+  transfers = excluded.transfers,
+  zero_value = excluded.zero_value,
+  volume_raw = excluded.volume_raw,
+  senders = excluded.senders,
+  receivers = excluded.receivers,
+  ge_1m_count = excluded.ge_1m_count,
+  ge_1m_volume_raw = excluded.ge_1m_volume_raw,
+  minted_raw = excluded.minted_raw,
+  burned_raw = excluded.burned_raw,
+  synced_at = excluded.synced_at`)
+		if err != nil {
+			return err
+		}
+		defer stmt.Close()
+		minDay, maxDay := p.daily[0].Day, p.daily[len(p.daily)-1].Day
+		for _, r := range p.daily {
+			if r.Day < minDay {
+				minDay = r.Day
+			}
+			if r.Day > maxDay {
+				maxDay = r.Day
+			}
+			var minted, burned any
+			if r.MintedRaw != "" {
+				minted = r.MintedRaw
+			}
+			if r.BurnedRaw != "" {
+				burned = r.BurnedRaw
+			}
+			if _, err := stmt.ExecContext(saveCtx,
+				r.Day, r.Asset, r.Chain, r.Transfers, r.ZeroValue, r.VolumeRaw,
+				r.Senders, r.Receivers, r.Ge1MCount, r.Ge1MVolumeRaw, minted, burned,
+				stableTS(r.SyncedAt),
+			); err != nil {
+				return err
+			}
+		}
+		if _, err := tx.ExecContext(saveCtx,
+			`DELETE FROM stable_large_transfers WHERE chain = ? AND day >= ? AND day <= ?`,
+			p.chain, minDay, maxDay,
+		); err != nil {
+			return err
+		}
+		if len(p.largeTransfers) > 0 {
+			ltStmt, err := tx.PrepareContext(saveCtx, `
+INSERT OR REPLACE INTO stable_large_transfers (
+  day, asset, chain, tx_hash, log_index, ts, from_addr, to_addr, amount_raw
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+			if err != nil {
+				return err
+			}
+			defer ltStmt.Close()
+			for _, r := range p.largeTransfers {
+				if _, err := ltStmt.ExecContext(saveCtx,
+					r.Day, r.Asset, r.Chain, r.TxHash, r.LogIndex, r.TS, r.From, r.To, r.AmountRaw,
+				); err != nil {
+					return err
+				}
+			}
+		}
+	}
+	if len(p.supplyEvents) > 0 {
+		seStmt, err := tx.PrepareContext(saveCtx, `
+INSERT OR REPLACE INTO stable_supply_events (
+  chain, tx_hash, log_index, day, ts, asset, kind, amount_raw, actor
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+		if err != nil {
+			return err
+		}
+		defer seStmt.Close()
+		for _, r := range p.supplyEvents {
+			if _, err := seStmt.ExecContext(saveCtx,
+				r.Chain, r.TxHash, r.LogIndex, r.Day, r.TS, r.Asset, r.Kind, r.AmountRaw, r.Actor,
+			); err != nil {
+				return err
+			}
+		}
+	}
+	for _, ev := range p.controlEvents {
+		if _, err := tx.ExecContext(saveCtx, `INSERT OR IGNORE INTO stable_control_events
+(detected_at, asset, chain, field, old_value, new_value, first_seen, source, confirmed_by, tx_hash) VALUES (?,?,?,?,?,?,?,?,?,?)`,
+			stableTS(ev.DetectedAt), ev.Asset, ev.Chain, ev.Field, ev.Old, ev.New, stableTS(ev.FirstSeen), ev.Source, ev.ConfirmedBy, ev.TxHash); err != nil {
+			return err
+		}
+	}
+	if err := ensureSyncRow(saveCtx, tx, jobID); err != nil {
+		return err
+	}
+	if err := updateSyncWatermarksTx(saveCtx, tx, jobID, newFrom, cursor, rows, now); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
 func (s *riskStore) stableOnchainDaily(ctx context.Context, asset, fromDay string) ([]StableOnchainDay, error) {
 	if err := s.ensureStableSchema(ctx); err != nil {
 		return nil, err

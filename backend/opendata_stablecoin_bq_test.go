@@ -862,3 +862,117 @@ func TestStableBQSourceNotCaughtUpAndBudgetPausedReset(t *testing.T) {
 		}
 	})
 }
+
+func TestStableBQDestroyedBlackFundsCapAndTronGate(t *testing.T) {
+	ctx := context.Background()
+	d0 := civil.Date{Year: 2026, Month: 10, Day: 18}
+	d1 := civil.Date{Year: 2026, Month: 10, Day: 19}
+	now := time.Date(2026, 10, 19, 12, 0, 0, 0, time.UTC)
+
+	// 1. [S-H1] Ethereum USDT DestroyedBlackFunds(address,uint256) (non-indexed words 0 & 1) + direct 0x0 burn preserved.
+	store := newTestRiskStore(t)
+	ethActor := strings.Repeat("0", 24) + "4914f61d25e5c567143774b76edbf4d5109a8566"
+	destroyAmtHex := strings.Repeat("0", 52) + "09184e72a000" // 10,000,000.000000 (1e13 raw)
+	ethSrc := &fakeStableEthSource{
+		ready: true,
+		transfers: []stableEthTransferAggRow{
+			{
+				Day: "2026-10-18", Token: usdtContract, Transfers: 150_000, VolumeRaw: "5000000000000000",
+				MintedRaw: "0", BurnedRaw: "2000000000000", // 2M direct Transfer(..., 0x0)
+			},
+			{Day: "2026-10-18", Token: usdcContract, Transfers: 90_000, VolumeRaw: "3000000000000000"},
+			{Day: "2026-10-18", Token: eurcContract, Transfers: 500, VolumeRaw: "20000000000000"},
+		},
+		logs: []stableEthLogRow{
+			{
+				Day: "2026-10-18", TxHash: "0x" + strings.Repeat("d", 64), LogIndex: 5, BlockNumber: 21000010,
+				TS: "2026-10-18T16:00:00Z", Address: usdtContract, Topic0: topicUSDTDestroyedBlackFunds,
+				Data: "0x" + ethActor + destroyAmtHex,
+			},
+		},
+		billedA: 500 << 20,
+		billedB: 400 << 20,
+	}
+	ethJob := &stableEthJob{store: store, src: ethSrc, minUSDTTransfers: stableEthUSDTMinDailyTransfers}
+	resEth, _, err := ethJob.Run(ctx, d0, d1, 10<<30)
+	if err != nil {
+		t.Fatalf("stable_eth Run with DestroyedBlackFunds failed: %v", err)
+	}
+	// [S-M2] Store succeeds even when caller ctx is already cancelled.
+	cancCtx, cancel := context.WithCancel(ctx)
+	cancel()
+	if err := ethJob.Store(cancCtx, store, resEth, "2026-10-18", "2026-10-18", now); err != nil {
+		t.Fatalf("stable_eth Store with cancelled ctx failed: %v", err)
+	}
+	ethDays, err := store.stableOnchainDaily(ctx, "usdt", "2026-10-18")
+	if err != nil || len(ethDays) != 1 || ethDays[0].BurnedNative == nil || math.Abs(*ethDays[0].BurnedNative-12_000_000) > 1e-6 {
+		t.Fatalf("ETH USDT BurnedNative = %+v, err=%v; want 12M (2M 0x0 + 10M DestroyedBlackFunds)", ethDays, err)
+	}
+	ethEvs, err := store.stableSupplyEvents(ctx, "usdt", "2026-10-18", 10)
+	if err != nil || len(ethEvs) != 1 || ethEvs[0].Kind != "burn" || math.Abs(ethEvs[0].AmountNative-10_000_000) > 1e-6 || ethEvs[0].Actor != "0x4914f61d25e5c567143774b76edbf4d5109a8566" {
+		t.Fatalf("ETH DestroyedBlackFunds supply event = %+v, err=%v", ethEvs, err)
+	}
+
+	// 2. [S-H1] TRON USDT DestroyedBlackFunds (indexed topics[1], data word 0) reconciles cleanly alongside Redeem.
+	storeTron := newTestRiskStore(t)
+	redeemHex := "0x" + strings.Repeat("0", 52) + "048c27395000" // 5,000,000.000000 (5e12 raw)
+	tronSrc := &fakeStableTronSource{
+		ready: true,
+		transfers: []stableTronTransferAggRow{{
+			Day: "2026-10-18", Transfers: 1_800_000, VolumeRaw: "12000000000000000",
+			MintedRaw: "0", BurnedRaw: "5000000000000", // Redeem emits Transfer(..., 0x0); DestroyedBlackFunds does not!
+		}},
+		logs: []stableTronLogRow{
+			{Day: "2026-10-18", TxHash: strings.Repeat("e", 64), LogIndex: 1, BlockNumber: 65000001, TS: "2026-10-18T10:00:00Z", Topic0: topicUSDTRedeem, Data: redeemHex},
+			{Day: "2026-10-18", TxHash: "3c122ce014b031512947edd352c008ddbd26abeb7b4dbfc1e51a39edf9becc40", LogIndex: 2, BlockNumber: 65000002, TS: "2026-10-18T11:00:00Z", Topic0: topicUSDTDestroyedBlackFunds, Topic1: "0x" + ethActor, Data: "0x" + destroyAmtHex},
+		},
+	}
+	tronJob := &stableTronJob{store: storeTron, src: tronSrc, minTransfers: stableTronUSDTMinDailyTransfers}
+	resTron, _, err := tronJob.Run(ctx, d0, d1, 10<<30)
+	if err != nil {
+		t.Fatalf("stable_tron Run with DestroyedBlackFunds failed: %v", err)
+	}
+	if err := tronJob.Store(ctx, storeTron, resTron, "2026-10-18", "2026-10-18", now); err != nil {
+		t.Fatal(err)
+	}
+	tronDays, err := storeTron.stableOnchainDaily(ctx, "usdt", "2026-10-18")
+	if err != nil || len(tronDays) != 1 || tronDays[0].BurnedNative == nil || math.Abs(*tronDays[0].BurnedNative-15_000_000) > 1e-6 {
+		t.Fatalf("TRON USDT BurnedNative = %+v, err=%v; want 15M (5M Redeem + 10M DestroyedBlackFunds)", tronDays, err)
+	}
+
+	// 3. [S-H2] Single-cap enforcement: when FetchTransfers consumes full maxBytes, FetchLogs must NOT run.
+	ethSrc.fetchCalls = 0
+	ethSrc.billedA = 1 << 30
+	if _, _, err := ethJob.Run(ctx, d0, d1, 1<<30); err == nil {
+		t.Fatal("expected over-budget abort when FetchTransfers billed full maxBytes")
+	}
+	if ethSrc.fetchCalls != 1 {
+		t.Fatalf("FetchLogs ran despite 0 remaining cap (fetchCalls=%d, want 1)", ethSrc.fetchCalls)
+	}
+
+	// 4. [S-H2] Estimate uses dryRunSizedReservation (1.25x) AND bigquery.tron=false rejects manual /estimate & /run.
+	tronOff := false
+	clock := time.Date(2026, 10, 19, 13, 21, 0, 0, time.UTC)
+	th, _, _ := newStablePegTestHandler(t, StablecoinConfig{BigQuery: StablecoinBigQueryConfig{Tron: &tronOff, MonthlyBudgetGiB: 10}}, &clock)
+	if err := ensureSyncRow(ctx, th.stable.store.db, stableEthJobID); err != nil {
+		t.Fatal(err)
+	}
+	if err := updateSyncWatermarksTx(ctx, th.stable.store.db, stableEthJobID, "2026-07-21", "2026-10-17", 10, clock); err != nil {
+		t.Fatal(err)
+	}
+	// Budget = 10 GiB; dry-run = 9 GiB -> 9 * 1.25 = 11.25 GiB > 10 GiB -> FitsBudget must be false!
+	ethSrc9G := &fakeStableEthSource{ready: true, dryA: 5 << 30, dryB: 4 << 30}
+	th.stable.bqRunner = newStableBQRunner(th.stable.settings, th.stable.store, ethSrc9G, tronSrc, func() time.Time { return clock })
+	rec9G := stableBQPost(t, th.StablecoinBQEstimate, "/api/opendata/stablecoin/bigquery/estimate?job=stable_eth", "127.0.0.1:1234", "application/json", "stablecoin-bq", "{}")
+	est9G := decodeStable[StableBQEstimateResponse](t, rec9G)
+	if est9G.FitsBudget {
+		t.Fatalf("FitsBudget = true for 9 GiB dry-run (11.25 GiB reservation) against 10 GiB budget")
+	}
+	// Disabled TRON -> 409 on both /estimate and /run.
+	if rec := stableBQPost(t, th.StablecoinBQEstimate, "/api/opendata/stablecoin/bigquery/estimate?job=stable_tron", "127.0.0.1:1234", "application/json", "stablecoin-bq", "{}"); rec.Code != http.StatusConflict {
+		t.Fatalf("disabled stable_tron estimate = %d, want 409", rec.Code)
+	}
+	if rec := stableBQPost(t, th.StablecoinBQRun, "/api/opendata/stablecoin/bigquery/run?job=stable_tron", "127.0.0.1:1234", "application/json", "stablecoin-bq", `{"confirmed_estimate_bytes": 1000}`); rec.Code != http.StatusConflict {
+		t.Fatalf("disabled stable_tron run = %d, want 409", rec.Code)
+	}
+}
