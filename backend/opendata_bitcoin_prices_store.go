@@ -34,9 +34,18 @@ func (s *riskStore) ensureBtcPricesSchema(ctx context.Context) error {
 	if s == nil || s.db == nil {
 		return fmt.Errorf("btc prices: nil store")
 	}
+	if s.btcPricesReady.Load() {
+		return nil
+	}
+	s.schemaMu.Lock()
+	defer s.schemaMu.Unlock()
+	if s.btcPricesReady.Load() {
+		return nil
+	}
 	if _, err := s.db.ExecContext(ctx, btcPricesSchema); err != nil {
 		return fmt.Errorf("btc prices schema: %w", err)
 	}
+	s.btcPricesReady.Store(true)
 	return nil
 }
 

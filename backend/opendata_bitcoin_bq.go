@@ -6,13 +6,16 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"math"
+	"net/http"
 	"os"
 	"strconv"
 	"strings"
 	"time"
 
 	"cloud.google.com/go/bigquery"
+	"google.golang.org/api/googleapi"
 	"google.golang.org/api/iterator"
 )
 
@@ -125,9 +128,18 @@ func (s *riskStore) ensureBtcBQSchema(ctx context.Context) error {
 	if s == nil || s.db == nil {
 		return fmt.Errorf("btc bq: nil store")
 	}
+	if s.btcBQReady.Load() {
+		return nil
+	}
+	s.schemaMu.Lock()
+	defer s.schemaMu.Unlock()
+	if s.btcBQReady.Load() {
+		return nil
+	}
 	if _, err := s.db.ExecContext(ctx, btcBQSchema); err != nil {
 		return fmt.Errorf("btc bq schema: %w", err)
 	}
+	s.btcBQReady.Store(true)
 	return nil
 }
 
@@ -268,7 +280,7 @@ func (b *btcBudget) reserveWithOpts(ctx context.Context, job string, bytes, hard
 	if job == btcBaselineJobID {
 		var active int64
 		if err := tx.QueryRowContext(ctx,
-			`SELECT COUNT(*) FROM `+resTbl+` WHERE job = ? AND expires_at > ?`,
+			`SELECT COUNT(*) FROM `+resTbl+` WHERE job = ? AND (expires_at > ? OR bq_job_id != '')`,
 			btcBaselineJobID, nowStr,
 		).Scan(&active); err != nil {
 			return "", err
@@ -301,8 +313,8 @@ func (b *btcBudget) reserveWithOpts(ctx context.Context, job string, bytes, hard
 	}
 	var reserved int64
 	if err := tx.QueryRowContext(ctx,
-		`SELECT COALESCE(SUM(bytes), 0) FROM `+resTbl+` WHERE expires_at > ? OR bq_job_id != ''`,
-		nowStr,
+		`SELECT COALESCE(SUM(bytes), 0) FROM `+resTbl+` WHERE expires_at > ? OR (bq_job_id != '' AND substr(created_at, 1, 7) = ?)`,
+		nowStr, month,
 	).Scan(&reserved); err != nil {
 		return "", err
 	}
@@ -396,11 +408,25 @@ ON CONFLICT(month, job) DO UPDATE SET billed_bytes = `+budgetTbl+`.billed_bytes 
 	return nil
 }
 
+func isBQJobNotFound(err error) bool {
+	if err == nil {
+		return false
+	}
+	var gErr *googleapi.Error
+	if errors.As(err, &gErr) && gErr.Code == http.StatusNotFound {
+		return true
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "notfound") || strings.Contains(msg, "not found")
+}
+
 // recoverStale settles expired reservations. When a reservation has a BigQuery
 // job ID, lookup queries the job's metadata (0 bytes billed) to settle actual
 // totalBytesBilled if the job finished; reservations without a job ID (e.g. a
-// crash between query submission and attachJob) settle their reserved bytes
-// conservatively so spend cannot be under-counted.
+// crash between query submission and attachJob), or reservations whose job ID
+// is permanently unrecoverable (404 Not Found or >24h past expiry, well beyond
+// BigQuery's 6h max query runtime), settle their reserved bytes conservatively
+// so spend cannot be under-counted or leaked forever.
 func (b *btcBudget) recoverStale(ctx context.Context, now time.Time, lookup func(jobID string) (billed int64, done bool, err error)) error {
 	if b == nil || b.store == nil || b.store.db == nil {
 		return nil
@@ -409,23 +435,25 @@ func (b *btcBudget) recoverStale(ctx context.Context, now time.Time, lookup func
 	if err := ensure(ctx); err != nil {
 		return err
 	}
-	nowStr := now.UTC().Format(time.RFC3339)
+	now = now.UTC()
+	nowStr := now.Format(time.RFC3339)
 	rows, err := b.store.db.QueryContext(ctx,
-		`SELECT id, bq_job_id, bytes FROM `+resTbl+` WHERE expires_at <= ? ORDER BY id`,
+		`SELECT id, bq_job_id, bytes, expires_at FROM `+resTbl+` WHERE expires_at <= ? ORDER BY id`,
 		nowStr,
 	)
 	if err != nil {
 		return err
 	}
 	type staleRow struct {
-		id      int64
-		bqJobID string
-		bytes   int64
+		id        int64
+		bqJobID   string
+		bytes     int64
+		expiresAt string
 	}
 	var stale []staleRow
 	for rows.Next() {
 		var r staleRow
-		if err := rows.Scan(&r.id, &r.bqJobID, &r.bytes); err != nil {
+		if err := rows.Scan(&r.id, &r.bqJobID, &r.bytes, &r.expiresAt); err != nil {
 			rows.Close()
 			return err
 		}
@@ -441,11 +469,34 @@ func (b *btcBudget) recoverStale(ctx context.Context, now time.Time, lookup func
 			}
 			continue
 		}
+		expTime, expErr := time.Parse(time.RFC3339, r.expiresAt)
+		veryOld := expErr == nil && now.Sub(expTime) > 24*time.Hour
 		if lookup == nil {
+			if veryOld {
+				slog.Warn("bq budget settling unrecoverable aged reservation without lookup", "id", r.id, "job_id", r.bqJobID, "bytes", r.bytes)
+				if err := b.settle(ctx, idStr, r.bytes); err != nil {
+					return err
+				}
+			}
 			continue
 		}
 		billed, done, lErr := lookup(r.bqJobID)
-		if lErr != nil || !done {
+		if lErr != nil {
+			slog.Warn("bq budget stale job lookup failed", "id", r.id, "job_id", r.bqJobID, "error", lErr)
+			if isBQJobNotFound(lErr) || veryOld {
+				if err := b.settle(ctx, idStr, r.bytes); err != nil {
+					return err
+				}
+			}
+			continue
+		}
+		if !done {
+			if veryOld {
+				slog.Warn("bq budget settling aged incomplete reservation", "id", r.id, "job_id", r.bqJobID, "bytes", r.bytes)
+				if err := b.settle(ctx, idStr, r.bytes); err != nil {
+					return err
+				}
+			}
 			continue
 		}
 		if err := b.settle(ctx, idStr, billed); err != nil {
@@ -475,8 +526,8 @@ func (b *btcBudget) status(ctx context.Context, now time.Time) (BtcBudgetStatus,
 		return BtcBudgetStatus{}, err
 	}
 	if err := b.store.db.QueryRowContext(ctx,
-		`SELECT COALESCE(SUM(bytes), 0) FROM `+resTbl+` WHERE expires_at > ? OR bq_job_id != ''`,
-		nowStr,
+		`SELECT COALESCE(SUM(bytes), 0) FROM `+resTbl+` WHERE expires_at > ? OR (bq_job_id != '' AND substr(created_at, 1, 7) = ?)`,
+		nowStr, month,
 	).Scan(&reserved); err != nil {
 		return BtcBudgetStatus{}, err
 	}
@@ -809,7 +860,7 @@ func (r *btcReadStoreImpl) baselineStatus(ctx context.Context) (BtcBaselineStatu
 	var activeRes int64
 	nowStr := r.budgetEl.now().UTC().Format(time.RFC3339)
 	if err := r.store.db.QueryRowContext(ctx,
-		`SELECT COUNT(*) FROM btc_reservations WHERE job = ? AND expires_at > ?`,
+		`SELECT COUNT(*) FROM btc_reservations WHERE job = ? AND (expires_at > ? OR bq_job_id != '')`,
 		btcBaselineJobID, nowStr,
 	).Scan(&activeRes); err == nil && activeRes > 0 {
 		out.Building = true
@@ -969,9 +1020,12 @@ func bqLookupJobBytes(ctx context.Context, client *bigquery.Client) func(jobID s
 			if part == "" {
 				continue
 			}
-			job, err := client.JobFromID(ctx, part)
+			job, err := client.JobFromIDLocation(ctx, part, "US")
 			if err != nil {
-				return 0, false, err
+				job, err = client.JobFromID(ctx, part)
+				if err != nil {
+					return 0, false, err
+				}
 			}
 			st := job.LastStatus()
 			if st == nil {
@@ -1024,6 +1078,9 @@ func btcRunQuery[T any](ctx context.Context, client *bigquery.Client, sqlText, j
 	if client == nil {
 		return nil, 0, fmt.Errorf("nil bigquery client")
 	}
+	if maxBytes <= 0 {
+		return nil, 0, fmt.Errorf("max_bytes_billed must be > 0, got %d", maxBytes)
+	}
 	q := client.Query(sqlText)
 	q.Parameters = params
 	q.MaxBytesBilled = maxBytes
@@ -1046,12 +1103,14 @@ func btcRunQuery[T any](ctx context.Context, client *bigquery.Client, sqlText, j
 		cancel()
 		return nil, billed, err
 	}
-	if err := status.Err(); err != nil {
-		return nil, 0, err
-	}
 	var billed int64
-	if qs, ok := status.Statistics.Details.(*bigquery.QueryStatistics); ok {
-		billed = qs.TotalBytesBilled
+	if status.Statistics != nil {
+		if qs, ok := status.Statistics.Details.(*bigquery.QueryStatistics); ok {
+			billed = qs.TotalBytesBilled
+		}
+	}
+	if err := status.Err(); err != nil {
+		return nil, billed, err
 	}
 	it, err := job.Read(ctx)
 	if err != nil {

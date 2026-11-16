@@ -13,6 +13,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io"
 	"math"
 	"math/big"
 	"net/http"
@@ -23,7 +24,8 @@ import (
 var evmHTTPClient = &http.Client{Timeout: 5 * time.Second}
 
 const (
-	evmRPCTimeout = 4 * time.Second
+	evmRPCTimeout            = 4 * time.Second
+	evmRPCMaxBodyBytes int64 = 2 << 20 // 2 MiB cap for JSON-RPC responses
 	// mainnet.base.org rejects default HTTP client user agents.
 	evmUserAgent = "biglens/1.0"
 
@@ -56,7 +58,15 @@ func evmRPC(ctx context.Context, url, method string, params ...any) (string, err
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 		return "", fmt.Errorf("evm rpc %s %s: upstream status %d", url, method, resp.StatusCode)
+	}
+	rawBody, err := io.ReadAll(io.LimitReader(resp.Body, evmRPCMaxBodyBytes+1))
+	if err != nil {
+		return "", fmt.Errorf("evm rpc %s %s read: %w", url, method, err)
+	}
+	if int64(len(rawBody)) > evmRPCMaxBodyBytes {
+		return "", fmt.Errorf("evm rpc %s %s: response exceeds %d bytes", url, method, evmRPCMaxBodyBytes)
 	}
 	var out struct {
 		Result string `json:"result"`
@@ -65,7 +75,7 @@ func evmRPC(ctx context.Context, url, method string, params ...any) (string, err
 			Message string `json:"message"`
 		} `json:"error"`
 	}
-	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+	if err := json.Unmarshal(rawBody, &out); err != nil {
 		return "", fmt.Errorf("evm rpc %s %s decode: %w", url, method, err)
 	}
 	if out.Error != nil {

@@ -15,6 +15,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"cloud.google.com/go/civil"
@@ -123,9 +124,13 @@ CREATE TABLE IF NOT EXISTS scam_fake_token_deployers (
 );`
 
 type riskStore struct {
-	db              *sql.DB
-	stableOnce      sync.Once
-	stableSchemaErr error
+	db                  *sql.DB
+	stableOnce          sync.Once
+	stableSchemaErr     error
+	schemaMu            sync.Mutex
+	btcBQReady          atomic.Bool
+	btcPricesReady      atomic.Bool
+	btcMarketDailyReady atomic.Bool
 }
 
 type listEntry struct{ Address, Label, ListedAt string }

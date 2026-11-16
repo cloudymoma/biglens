@@ -189,7 +189,7 @@ func (r *btcBaselineRunner) checkPreconditions(ctx context.Context, force bool) 
 
 	var active int64
 	if err := r.store.db.QueryRowContext(ctx,
-		`SELECT COUNT(*) FROM btc_reservations WHERE job = ? AND expires_at > ?`,
+		`SELECT COUNT(*) FROM btc_reservations WHERE job = ? AND (expires_at > ? OR bq_job_id != '')`,
 		btcBaselineJobID, nowStr,
 	).Scan(&active); err != nil {
 		return err

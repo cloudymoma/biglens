@@ -21,9 +21,18 @@ func (s *riskStore) ensureBtcMarketDailySchema(ctx context.Context) error {
 	if s == nil || s.db == nil {
 		return fmt.Errorf("btc market daily: nil store")
 	}
+	if s.btcMarketDailyReady.Load() {
+		return nil
+	}
+	s.schemaMu.Lock()
+	defer s.schemaMu.Unlock()
+	if s.btcMarketDailyReady.Load() {
+		return nil
+	}
 	if _, err := s.db.ExecContext(ctx, btcMarketDailySchema); err != nil {
 		return fmt.Errorf("btc market daily schema: %w", err)
 	}
+	s.btcMarketDailyReady.Store(true)
 	return nil
 }
 

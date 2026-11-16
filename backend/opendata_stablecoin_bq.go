@@ -305,6 +305,9 @@ func stableRunQuery[T any](ctx context.Context, client *bigquery.Client, sqlText
 	if client == nil {
 		return nil, 0, fmt.Errorf("nil bigquery client")
 	}
+	if maxBytes <= 0 {
+		return nil, 0, fmt.Errorf("max_bytes_billed must be > 0, got %d", maxBytes)
+	}
 	q := client.Query(sqlText)
 	q.Parameters = params
 	q.MaxBytesBilled = maxBytes
@@ -327,12 +330,14 @@ func stableRunQuery[T any](ctx context.Context, client *bigquery.Client, sqlText
 		cancel()
 		return nil, billed, err
 	}
-	if err := status.Err(); err != nil {
-		return nil, 0, err
-	}
 	var billed int64
-	if qs, ok := status.Statistics.Details.(*bigquery.QueryStatistics); ok {
-		billed = qs.TotalBytesBilled
+	if status.Statistics != nil {
+		if qs, ok := status.Statistics.Details.(*bigquery.QueryStatistics); ok {
+			billed = qs.TotalBytesBilled
+		}
+	}
+	if err := status.Err(); err != nil {
+		return nil, billed, err
 	}
 	it, err := job.Read(ctx)
 	if err != nil {

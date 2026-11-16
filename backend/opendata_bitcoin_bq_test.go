@@ -2,11 +2,18 @@ package main
 
 import (
 	"context"
+	"errors"
+	"math"
+	"net/http"
+	"net/http/httptest"
 	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
 	"time"
+
+	"cloud.google.com/go/bigquery"
+	"google.golang.org/api/googleapi"
 )
 
 func TestBtcBudgetReservationAcrossHandles(t *testing.T) {
@@ -439,5 +446,98 @@ func TestCryptoLatestRowTimeAtSQL(t *testing.T) {
 	}
 	if !strings.Contains(sqlOrig, "TIMESTAMP(@end_date)") {
 		t.Errorf("cryptoReadySQL changed unexpectedly: %s", sqlOrig)
+	}
+}
+
+func TestWriteJSONRejectsNonFiniteFloats(t *testing.T) {
+	rec := httptest.NewRecorder()
+	writeJSON(rec, map[string]float64{"bad": math.NaN()})
+	if rec.Code != http.StatusInternalServerError {
+		t.Fatalf("writeJSON(NaN) status = %d, want 500", rec.Code)
+	}
+	if rec.Body.Len() == 0 {
+		t.Fatal("writeJSON(NaN) produced empty body")
+	}
+}
+
+func TestEvmRPCRejectsOversizedResponse(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":1,"result":"0x`))
+		chunk := []byte(strings.Repeat("0", 64*1024))
+		for written := 0; written < int(evmRPCMaxBodyBytes)+128*1024; written += len(chunk) {
+			if _, err := w.Write(chunk); err != nil {
+				return
+			}
+		}
+	}))
+	defer srv.Close()
+
+	_, err := evmRPC(context.Background(), srv.URL, "eth_gasPrice")
+	if err == nil || !strings.Contains(err.Error(), "exceeds") {
+		t.Fatalf("evmRPC oversized body err = %v, want size limit error", err)
+	}
+}
+
+func TestBtcBudgetCrossMonthAndBaselineLockGuardrails(t *testing.T) {
+	ctx := context.Background()
+	store := newTestRiskStore(t)
+	settings := (BitcoinConfig{}).settings()
+	settings.BudgetBytes = 1000 << 30
+
+	oct := time.Date(2026, 10, 17, 10, 0, 0, 0, time.UTC)
+	now := oct
+	b := newBtcBudget(store, settings, func() time.Time { return now })
+
+	// 1. Baseline reservation with attached bq_job_id blocks a second baseline even past TTL.
+	resID, err := b.reserve(ctx, btcBaselineJobID, 700<<30)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := b.attachJob(ctx, resID, "bq-baseline-long"); err != nil {
+		t.Fatal(err)
+	}
+	now = oct.Add(2 * time.Hour)
+	if _, err := b.reserve(ctx, btcBaselineJobID, 100<<30); !errors.Is(err, errBtcBaselineInFlight) {
+		t.Fatalf("second baseline while bq_job_id attached past TTL = %v, want errBtcBaselineInFlight", err)
+	}
+
+	// 2. Transient 503 lookup keeps reservation in October, but does NOT block November budget.
+	if err := b.recoverStale(ctx, now, func(string) (int64, bool, error) {
+		return 0, false, &googleapi.Error{Code: 503, Message: "backendError"}
+	}); err != nil {
+		t.Fatal(err)
+	}
+	nov := time.Date(2026, 11, 2, 12, 0, 0, 0, time.UTC)
+	stNov, err := b.status(ctx, nov)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stNov.ReservedBytes != 0 {
+		t.Fatalf("November ReservedBytes with orphaned October job = %d, want 0", stNov.ReservedBytes)
+	}
+
+	// 3. 404 Not Found lookup settles the unrecoverable reservation conservatively in October.
+	if err := b.recoverStale(ctx, now, func(string) (int64, bool, error) {
+		return 0, false, &googleapi.Error{Code: 404, Message: "Not found: Job proj:US.bq-baseline-long"}
+	}); err != nil {
+		t.Fatal(err)
+	}
+	stOct, err := b.status(ctx, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stOct.ReservedBytes != 0 || stOct.SettledBytes != 700<<30 {
+		t.Fatalf("October status after 404 recovery = %+v, want reserved 0 and settled 700 GiB", stOct)
+	}
+}
+
+func TestRunQueryRejectsNonPositiveMaxBytes(t *testing.T) {
+	dummyClient := &bigquery.Client{}
+	if _, _, err := btcRunQuery[btcBlockRow](context.Background(), dummyClient, "SELECT 1", "test", nil, 0); err == nil {
+		t.Fatal("btcRunQuery accepted maxBytes=0")
+	}
+	if _, _, err := stableRunQuery[struct{ X int }](context.Background(), dummyClient, "SELECT 1", "test", nil, 0); err == nil {
+		t.Fatal("stableRunQuery accepted maxBytes=0")
 	}
 }
