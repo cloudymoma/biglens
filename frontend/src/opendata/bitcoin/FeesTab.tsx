@@ -21,11 +21,13 @@ const MEMPOOL_PERIODS: { id: '24h' | '1w' | '1m'; label: string }[] = [
 ];
 
 export default function FeesTab({
+  active = true,
   days,
   bqControl,
   bigquery,
   refreshTick,
 }: {
+  active?: boolean;
   days: number;
   bqControl: BitcoinBigQueryControl;
   bigquery: BtcMetaBigQuery | null;
@@ -34,14 +36,15 @@ export default function FeesTab({
   const [period, setPeriod] = useState<'24h' | '1w' | '1m'>('24h');
 
   const fetchFees = useCallback(() => fetchBitcoinFees(period), [period]);
-  const feesPoll = usePolling(fetchFees, 60_000, `btc-fees-${period}-${refreshTick}`);
+  const feesPoll = usePolling(fetchFees, 60_000, `btc-fees-${period}`, active, refreshTick);
 
   const fetchOnchain = useCallback(() => fetchBitcoinOnchain(days), [days]);
   const onchainPoll = usePolling(
     fetchOnchain,
     60_000,
-    `btc-onchain-${days}-${refreshTick}`,
-    bqControl.show,
+    `btc-onchain-${days}`,
+    active && bqControl.show,
+    refreshTick,
   );
 
   const feesData = feesPoll.data;

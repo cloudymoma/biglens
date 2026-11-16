@@ -139,7 +139,8 @@ export default function ControlsTab({
   refreshTick: number;
   matrix: StableMatrixRow[];
 }) {
-  const poll = usePolling(() => fetchStableControls(asset), 60_000, `stable-controls-${asset}-${refreshTick}`, active);
+  //Preserve keep polling only when active, while refreshTick updates in-place.
+  const poll = usePolling(() => fetchStableControls(asset), 60_000, `stable-controls-${asset}`, active, refreshTick);
   const data = poll.data;
   if (!data) {
     return poll.error ? <ErrorNote message={poll.error} /> : <ColdState>Loading controls…</ColdState>;
@@ -147,8 +148,17 @@ export default function ControlsTab({
   return (
     <div className="space-y-6">
       {poll.error && <ErrorNote message={poll.error} />}
+      {data.stale && (
+        <p
+          role="status"
+          className="rounded-xl border border-amber-300 bg-amber-50 px-3 py-2 text-xs text-amber-900 dark:border-amber-500/30 dark:bg-amber-500/10 dark:text-amber-200"
+        >
+          One or more contract control deployments have stale, unbaselined, or failed RPC reads. Affected deployments
+          are marked <strong>Unverified</strong> or <strong>RPC Error</strong> below instead of confirmed live state.
+        </p>
+      )}
       <p className={`text-[11px] ${cx.muted}`}>
-        Controls provider: {data.provider_status} · newest read {fmtDateTime(data.as_of)}. Every monitored deployment can freeze addresses; USDC and EURC are upgradeable
+        Controls provider: {data.provider_status} · newest confirmed read {fmtDateTime(data.as_of)}. Every monitored deployment can freeze addresses; USDC and EURC are upgradeable
         proxies; USDT on Ethereum can be deprecated in favor of an upgraded address; all three are pausable.
       </p>
       {data.assets.map(a => {

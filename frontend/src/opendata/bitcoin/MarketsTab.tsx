@@ -43,8 +43,14 @@ const KIND_LABELS: Record<string, { label: string; cls: string }> = {
 const isViaCoinGecko = (row: BtcVenueRow): boolean =>
   row.sources.length > 0 && row.sources[0].via === 'coingecko';
 
-export default function MarketsTab({ refreshTick }: { refreshTick: number }) {
-  const poll = usePolling(fetchBitcoinMarkets, 60_000, `btc-markets-${refreshTick}`);
+export default function MarketsTab({
+  active = true,
+  refreshTick,
+}: {
+  active?: boolean;
+  refreshTick: number;
+}) {
+  const poll = usePolling(fetchBitcoinMarkets, 60_000, 'btc-markets', active, refreshTick);
   const data = poll.data;
 
   if (poll.error && !data) {
@@ -653,7 +659,7 @@ export default function MarketsTab({ refreshTick }: { refreshTick: number }) {
           note="Curated BTC OI share (* = via CoinGecko, wk = CFTC weekly)"
         >
           {oiShares.length > 0 ? (
-            <ReactECharts option={oiShareOption} style={{ height: 280 }} />
+            <ReactECharts option={oiShareOption} style={{ height: 280 }} notMerge />
           ) : (
             <EmptyState text="Open interest distribution unavailable." />
           )}
@@ -714,7 +720,7 @@ export default function MarketsTab({ refreshTick }: { refreshTick: number }) {
           note="Deribit & Kraken dated futures: (F/S − 1) × 365 / DaysToExpiry"
         >
           {basis.length > 0 ? (
-            <ReactECharts option={basisOption} style={{ height: 270 }} />
+            <ReactECharts option={basisOption} style={{ height: 270 }} notMerge />
           ) : (
             <EmptyState text="Dated futures basis points unavailable." />
           )}
@@ -781,7 +787,7 @@ export default function MarketsTab({ refreshTick }: { refreshTick: number }) {
           note="Net positioning in BTC (5 BTC/contract): Asset Managers, Leveraged Funds, Dealers"
         >
           {cmeHistory.length > 0 ? (
-            <ReactECharts option={cmeOption} style={{ height: 300 }} />
+            <ReactECharts option={cmeOption} style={{ height: 300 }} notMerge />
           ) : (
             <EmptyState text="CFTC Commitments of Traders history unavailable." />
           )}
@@ -796,7 +802,7 @@ export default function MarketsTab({ refreshTick }: { refreshTick: number }) {
           )}`}
         >
           {dvol.length > 0 ? (
-            <ReactECharts option={dvolOption} style={{ height: 300 }} />
+            <ReactECharts option={dvolOption} style={{ height: 300 }} notMerge />
           ) : (
             <EmptyState text="Deribit DVOL series unavailable." />
           )}
@@ -817,7 +823,7 @@ export default function MarketsTab({ refreshTick }: { refreshTick: number }) {
         }
       >
         {history.length > 0 || okxRubik.length > 0 ? (
-          <ReactECharts option={historyOption} style={{ height: 280 }} />
+          <ReactECharts option={historyOption} style={{ height: 280 }} notMerge />
         ) : (
           <EmptyState text="Market history series warming up." />
         )}

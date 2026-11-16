@@ -247,5 +247,74 @@ test('R5.2: StablecoinDashboard polls /meta every 5s in-place while BQ runs with
   );
 });
 
+test('X-H4 & X-C1: startPollingDriver catches up after skipped hidden interval ticks, usePolling guards out-of-order responses, and StableBigQueryJobsPanel locks concurrent dry-runs & disabled TRON', async () => {
+  const { startPollingDriver } = await import('../src/opendata/common/usePolling.ts');
+  const pollingSrc = readFileSync(new URL('../src/opendata/common/usePolling.ts', import.meta.url), 'utf8');
+  const dashSrc = readFileSync(new URL('../src/opendata/stablecoin/StablecoinDashboard.tsx', import.meta.url), 'utf8');
+  const lockedSrc = readFileSync(new URL('../src/opendata/stablecoin/StableBigQueryLocked.tsx', import.meta.url), 'utf8');
+
+  let hidden = false;
+  let visCb: (() => void) | null = null;
+  let tickCb: (() => void) | null = null;
+  let runs = 0;
+
+  const stop = startPollingDriver({
+    intervalMs: 60_000,
+    isHidden: () => hidden,
+    subscribeVisibility: cb => {
+      visCb = cb;
+      return () => {
+        visCb = null;
+      };
+    },
+    setIntervalFn: cb => {
+      tickCb = cb;
+      return 42;
+    },
+    clearIntervalFn: () => {
+      tickCb = null;
+    },
+    onRun: () => {
+      runs += 1;
+    },
+  });
+
+  assert.equal(runs, 1, 'initial visible mount runs immediately');
+  // Quick background/foreground toggle without a skipped interval tick does not spam an extra fetch.
+  hidden = true;
+  visCb?.();
+  hidden = false;
+  visCb?.();
+  assert.equal(runs, 1, 'foregrounding before any interval tick was skipped must not duplicate fetch');
+
+  // Now hide across an interval tick: the tick is skipped while hidden, then foregrounding catches up immediately.
+  hidden = true;
+  tickCb?.();
+  assert.equal(runs, 1, 'interval tick while hidden must be skipped');
+  hidden = false;
+  visCb?.();
+  assert.equal(runs, 2, 'foregrounding after a skipped interval tick must trigger immediate catch-up');
+  stop();
+
+  assert.ok(
+    pollingSrc.includes('mySeq === seq') && pollingSrc.includes('AbortController'),
+    'usePolling must guard out-of-order responses with a monotonic sequence ID and AbortController',
+  );
+  assert.ok(
+    dashSrc.includes("'stable-meta'") &&
+      dashSrc.includes("addEventListener('popstate'") &&
+      dashSrc.includes("tab === 'overview' ? overviewRange : effectiveRange(tab, v.range)"),
+    'StablecoinDashboard must keep /meta key stable, sync overviewRange on tab switch, and handle browser popstate',
+  );
+  assert.ok(
+    lockedSrc.includes('estimatingJob !== null') &&
+      lockedSrc.includes('pendingEst !== null') &&
+      lockedSrc.includes('estimateSeqRef') &&
+      lockedSrc.includes('bigquery.tron === false') &&
+      lockedSrc.includes('Disabled in conf.yaml'),
+    'StableBigQueryJobsPanel must lock concurrent Run now dry-runs and disable stable_tron when bigquery.tron is false',
+  );
+});
+
 
 

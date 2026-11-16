@@ -26,6 +26,10 @@ const CONF_SNIPPET = `stablecoin:
   bigquery:
     jobs: true`;
 
+const TRON_SNIPPET = `stablecoin:
+  bigquery:
+    tron: true`;
+
 function yesterdayUTC(referenceIso?: string | null): string | null {
   const base = referenceIso ? Date.parse(referenceIso) : Date.now();
   if (Number.isNaN(base)) return null;
@@ -269,6 +273,20 @@ export function StableBigQueryJobsPanel({
   const triggerBtnRefs = useRef<Record<string, HTMLButtonElement | null>>({});
   const lastTriggerJobRef = useRef<string | null>(null);
   const wasRunningRef = useRef<Record<string, boolean>>({});
+  const estimateSeqRef = useRef(0);
+
+  useEffect(() => {
+    return () => {
+      estimateSeqRef.current += 1;
+    };
+  }, []);
+
+  const cancelPendingEstimate = () => {
+    if (confirmingRun) return;
+    estimateSeqRef.current += 1;
+    setEstimatingJob(null);
+    setPendingEst(null);
+  };
 
   // Open/close native <dialog> and manage keyboard focus.
   useEffect(() => {
@@ -330,9 +348,9 @@ export function StableBigQueryJobsPanel({
   const yday = yesterdayUTC(asOf || nextNewDayIso);
   const anyJobRunning = Boolean(statuses.stable_eth?.running || statuses.stable_tron?.running);
 
-  const handleCopySnippet = async (job: string) => {
+  const handleCopySnippet = async (job: string, snippet = CONF_SNIPPET) => {
     try {
-      await navigator.clipboard?.writeText(CONF_SNIPPET);
+      await navigator.clipboard?.writeText(snippet);
       setCopiedJob(job);
       window.setTimeout(() => setCopiedJob(prev => (prev === job ? null : prev)), 2000);
     } catch {
@@ -341,12 +359,15 @@ export function StableBigQueryJobsPanel({
   };
 
   const handleRunNowClick = async (job: string) => {
+    if (estimatingJob !== null || pendingEst !== null || confirmingRun) return;
+    const reqId = ++estimateSeqRef.current;
     setErrorMessage('');
     setLiveMessage(`Running free dry-run estimate for ${job}…`);
     setEstimatingJob(job);
     lastTriggerJobRef.current = job;
     try {
       const est = await estimateStableBQJob(job);
+      if (reqId !== estimateSeqRef.current) return;
       if (est.nothing_to_do) {
         setNothingToDoByJob(prev => ({ ...prev, [job]: true }));
         setLiveMessage(`${job} is already up to date through yesterday UTC.`);
@@ -357,11 +378,14 @@ export function StableBigQueryJobsPanel({
         `Estimate ready for ${job}: ${fmtBytesGiB(est.estimated_bytes)} (~$${est.estimated_usd.toFixed(4)}). Review and confirm to start.`,
       );
     } catch (err) {
+      if (reqId !== estimateSeqRef.current) return;
       const { message } = extractErrStatusAndMessage(err);
       setErrorMessage(message);
       setLiveMessage(`Estimate failed for ${job}: ${message}`);
     } finally {
-      setEstimatingJob(null);
+      if (reqId === estimateSeqRef.current) {
+        setEstimatingJob(null);
+      }
     }
   };
 
@@ -477,14 +501,23 @@ export function StableBigQueryJobsPanel({
         {(['stable_eth', 'stable_tron'] as const).map(jobId => {
           const st = statuses[jobId];
           const meta = JOB_LABELS[jobId];
+          const tronDisabled = jobId === 'stable_tron' && bigquery.tron === false;
           const scheduleOn =
-            st?.schedule_enabled ?? Boolean(bigquery.jobs && (jobId !== 'stable_tron' || bigquery.tron));
+            st?.schedule_enabled ?? Boolean(bigquery.jobs && !tronDisabled);
           const isRunning = Boolean(st?.running);
           const isStopped = st?.state === 'stopped';
           const syncedThru = st?.synced_through || '';
           const upToDate =
             Boolean(nothingToDoByJob[jobId]) || Boolean(yday && syncedThru && syncedThru >= yday);
-          const disableRun = isRunning || isStopped || upToDate || estimatingJob === jobId;
+          const disableRun =
+            isRunning ||
+            isStopped ||
+            tronDisabled ||
+            upToDate ||
+            estimatingJob !== null ||
+            pendingEst !== null ||
+            confirmingRun;
+          const snippet = tronDisabled ? TRON_SNIPPET : CONF_SNIPPET;
 
           return (
             <div key={jobId} className={`${cx.inset} flex flex-col justify-between gap-3`}>
@@ -515,9 +548,11 @@ export function StableBigQueryJobsPanel({
                         ? 'Running…'
                         : estimatingJob === jobId
                           ? 'Estimating…'
-                          : upToDate
-                            ? `Up to date through ${syncedThru || yday || 'yesterday'}`
-                            : 'Run now'}
+                          : tronDisabled
+                            ? 'Disabled in conf.yaml'
+                            : upToDate
+                              ? `Up to date through ${syncedThru || yday || 'yesterday'}`
+                              : 'Run now'}
                     </span>
                   </button>
                 </div>
@@ -528,6 +563,10 @@ export function StableBigQueryJobsPanel({
                     <span className={cx.muted}>Schedule</span>
                     {scheduleOn ? (
                       <span className="font-medium text-emerald-700 dark:text-emerald-400">on (hourly)</span>
+                    ) : tronDisabled ? (
+                      <span className={`font-medium ${cx.text}`}>
+                        off: set <code>stablecoin.bigquery.tron: true</code> in conf.yaml
+                      </span>
                     ) : (
                       <span className={`font-medium ${cx.text}`}>
                         off: set <code>stablecoin.bigquery.jobs: true</code> in conf.yaml
@@ -536,10 +575,10 @@ export function StableBigQueryJobsPanel({
                   </div>
                   {!scheduleOn && (
                     <div className="mt-2 flex items-center justify-between gap-2 rounded border border-zinc-200 bg-zinc-50 px-2.5 py-1.5 dark:border-zinc-800 dark:bg-zinc-900">
-                      <pre className={`overflow-x-auto font-mono text-[11px] ${cx.text}`}>{CONF_SNIPPET}</pre>
+                      <pre className={`overflow-x-auto font-mono text-[11px] ${cx.text}`}>{snippet}</pre>
                       <button
                         type="button"
-                        onClick={() => handleCopySnippet(jobId)}
+                        onClick={() => handleCopySnippet(jobId, snippet)}
                         aria-label={`Copy conf.yaml snippet for ${jobId}`}
                         className={`${cx.buttonSmall} ${cx.focus} shrink-0`}
                       >
@@ -603,7 +642,7 @@ export function StableBigQueryJobsPanel({
         aria-labelledby="stable-bq-confirm-title"
         onCancel={e => {
           e.preventDefault();
-          setPendingEst(null);
+          cancelPendingEstimate();
         }}
         className="m-auto w-full max-w-md rounded-2xl border border-zinc-200 bg-white p-5 text-zinc-900 shadow-xl backdrop:bg-black/50 dark:border-zinc-800 dark:bg-[#111114] dark:text-zinc-100"
       >
@@ -620,7 +659,7 @@ export function StableBigQueryJobsPanel({
               </div>
               <button
                 type="button"
-                onClick={() => setPendingEst(null)}
+                onClick={cancelPendingEstimate}
                 aria-label="Cancel BigQuery run"
                 className={`${cx.buttonSmall} ${cx.focus}`}
               >
@@ -642,6 +681,12 @@ export function StableBigQueryJobsPanel({
                 </dd>
               </div>
               <div className="flex justify-between gap-2">
+                <dt className={cx.muted}>Reserved while running</dt>
+                <dd className={`font-mono ${cx.text}`}>
+                  {fmtBytesGiB(Math.max(1024 ** 3, Math.ceil(pendingEst.estimated_bytes * 1.25)))} (1.25×, min 1 GiB)
+                </dd>
+              </div>
+              <div className="flex justify-between gap-2">
                 <dt className={cx.muted}>Budget used now</dt>
                 <dd className={`font-mono ${cx.text}`}>
                   {fmtBytesGiB(pendingEst.budget_used_bytes)} /{' '}
@@ -651,8 +696,10 @@ export function StableBigQueryJobsPanel({
               <div className="flex justify-between gap-2">
                 <dt className={cx.muted}>Budget after this run</dt>
                 <dd className={`font-mono ${cx.text}`}>
-                  {fmtBytesGiB(pendingEst.budget_used_bytes + pendingEst.estimated_bytes)} /{' '}
-                  {(pendingEst.budget_limit_bytes / 1024 ** 3).toFixed(0)} GiB
+                  {fmtBytesGiB(
+                    pendingEst.budget_used_bytes + Math.max(1024 ** 3, Math.ceil(pendingEst.estimated_bytes * 1.25)),
+                  )}{' '}
+                  / {(pendingEst.budget_limit_bytes / 1024 ** 3).toFixed(0)} GiB
                 </dd>
               </div>
             </dl>
@@ -678,7 +725,7 @@ export function StableBigQueryJobsPanel({
               <button
                 ref={cancelBtnRef}
                 type="button"
-                onClick={() => setPendingEst(null)}
+                onClick={cancelPendingEstimate}
                 className={`${cx.button} ${cx.focus}`}
               >
                 Cancel

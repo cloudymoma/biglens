@@ -94,6 +94,14 @@ export const fmtLastRunUTC = (
   return `${dt} · ${status.last_run_trigger || '—'} · ${status.last_run_result || '—'} · ${fmtBytesGiB(status.last_run_bytes_billed)}`;
 };
 
+// isValidWorldGeoJSON ensures /maps/world.geo.json is a non-empty GeoJSON
+// FeatureCollection before registering it into ECharts' global map registry.
+export const isValidWorldGeoJSON = (v: unknown): boolean => {
+  if (typeof v !== 'object' || v === null) return false;
+  const obj = v as { type?: unknown; features?: unknown };
+  return obj.type === 'FeatureCollection' && Array.isArray(obj.features) && obj.features.length > 0;
+};
+
 // settledThroughUTC is the newest UTC day a manual run can fetch: the day
 // before the one that settles at next_new_day_at (≈ 06:30 UTC, after the 6 h
 // block-timestamp slack). "2026-10-20T06:30:00Z" → "2026-10-18".

@@ -91,13 +91,14 @@ function devOption(theme: Theme, assets: StablePegAsset[], range: string) {
     },
     grid: { left: 56, right: 24, top: 32, bottom: 32 },
     xAxis: { type: 'time', ...ax },
-    // The axis always spans at least ±40 bps so the ±30 band reads as a band.
+    // The axis always spans at least ±40 bps so the ±30 band reads as a band;
+    // non-finite ECharts bounds (when all dev_bps are null) fall back cleanly.
     yAxis: {
       type: 'value',
       name: 'bps',
       nameTextStyle: { color: c.muted },
-      min: (v: { min: number }) => Math.min(Math.floor(v.min), -40),
-      max: (v: { max: number }) => Math.max(Math.ceil(v.max), 40),
+      min: (v: { min: number }) => (Number.isFinite(v.min) ? Math.min(Math.floor(v.min), -40) : -40),
+      max: (v: { max: number }) => (Number.isFinite(v.max) ? Math.max(Math.ceil(v.max), 40) : 40),
       ...ax,
     },
     series: assets.map((a, i) => ({
@@ -165,7 +166,11 @@ function heatOption(theme: Theme, hm: StablePegHeatmap, label: string) {
       itemWidth: 14,
       itemHeight: 10,
       textStyle: { color: c.muted, fontSize: 10 },
-      pieces: HEAT_BINS.map((b, i) => (b.max === undefined ? { min: b.min, label: b.label, color: c.heat[i] } : { min: b.min, max: b.max, label: b.label, color: c.heat[i] })),
+      pieces: HEAT_BINS.map((b, i) =>
+        b.max === undefined
+          ? { gte: b.min, label: b.label, color: c.heat[i] }
+          : { gte: b.min, lt: b.max, label: b.label, color: c.heat[i] },
+      ),
     },
     series: [{ type: 'heatmap', data, emphasis: { itemStyle: { borderColor: c.text, borderWidth: 1 } } }],
   };
@@ -343,8 +348,19 @@ function depegOption(theme: Theme, assets: StablePegAsset[]) {
       name: `${SYM[a.asset]} daily close`,
       type: 'line',
       showSymbol: false,
+      connectNulls: false,
       color: ASSET_COLOR[a.asset],
-      data: lineCloses.map(d => ({ value: [d.day, d.dev_bps], close: d.close, source: d.source, numeraire: a.numeraire })),
+      data: withGaps(
+        lineCloses.map(d => ({
+          value: [d.day, d.dev_bps] as [string, number | null],
+          close: d.close as number | null,
+          source: d.source,
+          numeraire: a.numeraire,
+        })),
+        p => p.value[0],
+        2 * 86_400_000,
+        at => ({ value: [at, null] as [string, number | null], close: null, source: '', numeraire: a.numeraire }),
+      ),
       ...(markData.length > 0
         ? {
             markLine: {
@@ -389,9 +405,11 @@ function depegOption(theme: Theme, assets: StablePegAsset[]) {
     tooltip: {
       ...base.tooltip,
       trigger: 'axis',
-      formatter: (params: { seriesName?: string; data?: { value: [string, number]; close: number; source: string; numeraire: string }; color?: unknown }[]) => {
+      formatter: (params: { seriesName?: string; data?: { value: [string, number | null]; close: number | null; source: string; numeraire: string }; color?: unknown }[]) => {
         const day = params[0]?.data?.value[0] ?? '';
-        const notes = ann.filter(x => x.date === day).map(x => `${x.asset}: ${x.title}${x.extreme ? ` (${x.extreme})` : ''}`);
+        const notes = ann
+          .filter(x => day >= x.date && day <= (x.end_date || x.date))
+          .map(x => `${x.asset}: ${x.title}${x.extreme ? ` (${x.extreme})` : ''}`);
         return tipHtml(
           day,
           params.map(p => ({
@@ -522,7 +540,13 @@ function DepegHistory({ peg }: { peg: StablePeg }) {
         }
       >
         {peg.assets.every(a => a.depeg_days.length === 0) ? (
-          <ColdState>No stored day closes off peg.</ColdState>
+          peg.history_error ? (
+            <ErrorNote message="Depeg history could not be loaded from SQLite (not an all-clear)." />
+          ) : peg.assets.every(a => !a.history_from && a.daily_closes.length === 0) ? (
+            <ColdState>Loading depeg history: daily closes are still bootstrapping.</ColdState>
+          ) : (
+            <ColdState>No stored day closes off peg.</ColdState>
+          )
         ) : (
           <div className="max-h-[320px] overflow-auto">
             <table className={cx.table}>
@@ -642,8 +666,9 @@ export default function PegTab({
   const poll = usePolling(
     () => fetchStablePeg(asset, range),
     60_000,
-    `stable-peg-${asset}-${range}-${refreshTick}-${matrixHasPeg ? 'warm' : 'cold'}`,
+    `stable-peg-${asset}-${range}-${matrixHasPeg ? 'warm' : 'cold'}`,
     active,
+    refreshTick,
   );
   const peg = poll.data;
   if (!peg) {
@@ -655,6 +680,9 @@ export default function PegTab({
   return (
     <div className="space-y-5">
       {poll.error && <ErrorNote message={poll.error} />}
+      {peg.history_error && (
+        <ErrorNote message="Historical peg and depeg series could not be loaded from SQLite; showing live in-memory telemetry only." />
+      )}
       {peg.stale && (
         <p className="rounded-xl border border-amber-300 bg-amber-50 px-3 py-2 text-xs text-amber-900 dark:border-amber-500/30 dark:bg-amber-500/10 dark:text-amber-200">
           The latest peg sample is older than three intervals (15 min); the values below are the last good ones.

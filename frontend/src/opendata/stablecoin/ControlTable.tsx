@@ -1,4 +1,5 @@
 import { fmtDateTime, fmtShortAddr } from './format';
+import SignalChip from './SignalChip';
 import { cx } from './styles';
 import type { StableControlDeployment, StableControlField } from './types';
 import { CsvButton, ExtLink } from './ui';
@@ -49,17 +50,47 @@ function fieldStatus(f: StableControlField): string {
 }
 
 export default function ControlTable({ d }: { d: StableControlDeployment }) {
+  const hasReadError = d.fields.some(f => Boolean(f.read_error));
+  const hasStaleOrUnbaselined = d.fields.some(f => f.stale || !f.last_seen);
+  const verificationBadge =
+    d.paused === true ? (
+      <SignalChip state="critical" value="Paused" title="Contract is paused on-chain" />
+    ) : d.deprecated === true ? (
+      <SignalChip state="critical" value="Deprecated" title="Contract is marked deprecated on-chain" />
+    ) : hasReadError ? (
+      <SignalChip
+        state="unknown"
+        value="RPC Error"
+        title="Latest RPC read failed; showing last confirmed values if any"
+      />
+    ) : hasStaleOrUnbaselined ? (
+      <SignalChip
+        state="unknown"
+        value="Unverified"
+        title="No fresh confirmed RPC snapshot within the 1-hour freshness window"
+      />
+    ) : (
+      <SignalChip
+        state="normal"
+        value="Verified"
+        title="Confirmed across RPCs within the 1-hour freshness window"
+      />
+    );
+
   return (
     <div className={cx.inset}>
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <div className={`text-xs font-semibold ${cx.strong}`}>
-          {d.asset.toUpperCase()} on {d.chain_label}{' '}
-          <span className={`font-normal ${cx.muted}`}>
-            ({d.kind}) ·{' '}
-            <ExtLink href={d.explorer_url}>
-              <span className={cx.mono}>{fmtShortAddr(d.contract)}</span>
-            </ExtLink>
+        <div className={`flex flex-wrap items-center gap-2 text-xs font-semibold ${cx.strong}`}>
+          <span>
+            {d.asset.toUpperCase()} on {d.chain_label}{' '}
+            <span className={`font-normal ${cx.muted}`}>
+              ({d.kind}) ·{' '}
+              <ExtLink href={d.explorer_url}>
+                <span className={cx.mono}>{fmtShortAddr(d.contract)}</span>
+              </ExtLink>
+            </span>
           </span>
+          {verificationBadge}
         </div>
         <div className={`flex flex-wrap items-center gap-2 text-[11px] ${cx.muted}`}>
           <span>
@@ -69,7 +100,7 @@ export default function ControlTable({ d }: { d: StableControlDeployment }) {
           <CsvButton
             filename={`stablecoin-controls-${d.asset}-${d.chain}.csv`}
             label={`${d.asset.toUpperCase()} ${d.chain_label} control state`}
-            headers={['asset', 'chain', 'contract', 'field', 'value', 'unset', 'baseline', 'first_seen', 'confirmed_at', 'confirmed_by', 'last_read_at', 'read_error', 'pending_value', 'endpoint']}
+            headers={['asset', 'chain', 'contract', 'field', 'value', 'unset', 'baseline', 'first_seen', 'confirmed_at', 'confirmed_by', 'last_seen', 'last_read_at', 'stale', 'read_error', 'pending_value', 'endpoint']}
             rows={() =>
               d.fields.map(f => [
                 d.asset,
@@ -82,7 +113,9 @@ export default function ControlTable({ d }: { d: StableControlDeployment }) {
                 f.first_seen ?? '',
                 f.confirmed_at ?? '',
                 f.confirmed_by ?? '',
+                f.last_seen ?? '',
                 f.last_read_at ?? '',
+                f.stale ? 'yes' : 'no',
                 f.read_error ?? '',
                 f.pending?.value ?? '',
                 f.endpoint ?? '',
@@ -92,7 +125,10 @@ export default function ControlTable({ d }: { d: StableControlDeployment }) {
         </div>
       </div>
       <div className={`mt-1 text-[11px] ${cx.text}`}>
-        Paused: <span className="font-mono">{d.paused === null ? '—' : String(d.paused)}</span>
+        Paused:{' '}
+        <span className="font-mono">
+          {d.paused === null ? '—' : hasReadError || hasStaleOrUnbaselined ? `${String(d.paused)} (last confirmed)` : String(d.paused)}
+        </span>
         {d.deprecated !== undefined && (
           <>
             {' '}
@@ -107,7 +143,7 @@ export default function ControlTable({ d }: { d: StableControlDeployment }) {
         <table className={cx.table}>
           <thead>
             <tr>
-              {['Field', 'Value', 'Status', 'First seen', 'Last read', 'Endpoint'].map(h => (
+              {['Field', 'Value', 'Status', 'First seen', 'Last verified', 'Endpoint'].map(h => (
                 <th key={h} scope="col" className={cx.th}>
                   {h}
                 </th>
@@ -124,7 +160,9 @@ export default function ControlTable({ d }: { d: StableControlDeployment }) {
                 </td>
                 <td className={`${cx.tdWrap}`}>{fieldStatus(f)}</td>
                 <td className={`${cx.td} font-mono`}>{fmtDateTime(f.first_seen)}</td>
-                <td className={`${cx.td} font-mono`}>{fmtDateTime(f.last_read_at)}</td>
+                <td className={`${cx.td} font-mono`} title={f.last_read_at ? `Last read attempt: ${fmtDateTime(f.last_read_at)}` : undefined}>
+                  {fmtDateTime(f.last_seen)}
+                </td>
                 <td className={`${cx.td} ${cx.mono}`}>{f.endpoint || '—'}</td>
               </tr>
             ))}

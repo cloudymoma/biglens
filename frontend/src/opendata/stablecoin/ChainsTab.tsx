@@ -193,6 +193,68 @@ function OnchainActivitySection({
           </div>
         )}
       </Panel>
+
+      <Panel
+        title="On-chain mint, burn &amp; destroy events"
+        help="Mint, burn, issue, redeem and destroyed-blacklisted-funds events synced from BigQuery (Ethereum USDT/USDC/EURC and TRON USDT)."
+        right={
+          <CsvButton
+            filename={`stablecoin-supply-events-${asset}.csv`}
+            label="BigQuery on-chain supply events"
+            headers={['day', 'ts', 'asset', 'chain', 'kind', 'amount_native', 'actor', 'tx_hash', 'explorer_url']}
+            rows={() =>
+              onchain.supply_events.map(ev => [
+                ev.day,
+                ev.ts,
+                ev.asset,
+                ev.chain,
+                ev.kind,
+                ev.amount_native,
+                ev.actor ?? '',
+                ev.tx_hash,
+                ev.explorer_url ?? '',
+              ])
+            }
+          />
+        }
+      >
+        {onchain.supply_events.length === 0 ? (
+          <ColdState>No on-chain mint, burn or destroy events recorded in the selected window.</ColdState>
+        ) : (
+          <div className="max-h-[320px] overflow-auto">
+            <table className={cx.table}>
+              <thead>
+                <tr>
+                  {['Time', 'Asset', 'Chain', 'Action', 'Amount', 'Actor', 'Tx'].map(h => (
+                    <th key={h} scope="col" className={cx.th}>
+                      {h}
+                    </th>
+                  ))}
+                </tr>
+              </thead>
+              <tbody>
+                {onchain.supply_events.map(ev => (
+                  <tr key={`${ev.chain}-${ev.tx_hash}-${ev.log_index}`} className={cx.tr}>
+                    <td className={`${cx.td} font-mono`}>{fmtDateTime(ev.ts || ev.day)}</td>
+                    <td className={cx.td}>{ev.asset.toUpperCase()}</td>
+                    <td className={cx.td}>{ev.chain.toUpperCase()}</td>
+                    <td className={cx.td}>{ev.kind}</td>
+                    <td className={`${cx.td} font-mono`}>{fmtNative(ev.amount_native, ev.asset.toUpperCase())}</td>
+                    <td className={`${cx.td} ${cx.mono}`} title={ev.actor || undefined}>
+                      {ev.actor ? fmtShortAddr(ev.actor) : '—'}
+                    </td>
+                    <td className={cx.td}>
+                      <ExtLink href={ev.explorer_url}>
+                        <span className={cx.mono}>{fmtShortAddr(ev.tx_hash)}</span>
+                      </ExtLink>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </Panel>
     </div>
   );
 }
@@ -216,15 +278,17 @@ export default function ChainsTab({
   const poll = usePolling(
     () => fetchStableChains(asset),
     60_000,
-    `stable-chains-${asset}-${refreshTick}-${matrixHasSupply ? 'warm' : 'cold'}`,
+    `stable-chains-${asset}-${matrixHasSupply ? 'warm' : 'cold'}`,
     active,
+    refreshTick,
   );
   const showBQ = Boolean(bqControl?.show);
   const onchainPoll = usePolling(
     () => fetchStableOnchain(asset, 90),
     60_000,
-    `stable-onchain-${asset}-${refreshTick}-${showBQ ? 'on' : 'off'}`,
+    `stable-onchain-${asset}-${showBQ ? 'on' : 'off'}`,
     active && showBQ,
+    refreshTick,
   );
   const [expanded, setExpanded] = useState<Record<string, boolean>>({});
   const data = poll.data;
@@ -281,7 +345,7 @@ export default function ChainsTab({
                 <table className={cx.table}>
                   <thead>
                     <tr>
-                      {['Chain', 'Representation', 'Issuer circulating', 'Share', 'Transfer cost', 'Freeze mechanism', 'Contract'].map(h => (
+                      {['Chain', 'Representation', 'Circulating', 'Share', 'Transfer cost', 'Freeze mechanism', 'Contract'].map(h => (
                         <th key={h} scope="col" className={cx.th}>
                           {h}
                         </th>
@@ -304,7 +368,17 @@ export default function ChainsTab({
                           {r.tier}
                           {r.token_label ? ` · ${r.token_label}` : ''}
                         </td>
-                        <td className={`${cx.td} font-mono`}>{fmtNative(r.issuer_circulating_native ?? r.aggregator_circulating_native, a.symbol)}</td>
+                        <td className={`${cx.td} font-mono`}>
+                          {fmtNative(r.issuer_circulating_native ?? r.aggregator_circulating_native, a.symbol)}
+                          {r.issuer_circulating_native === null && r.aggregator_circulating_native !== null && (
+                            <span
+                              className={`ml-1 font-sans text-[10px] ${cx.muted}`}
+                              title="Issuer reports no figure for this chain; showing DefiLlama circulating"
+                            >
+                              · DefiLlama
+                            </span>
+                          )}
+                        </td>
                         <td className={`${cx.td} font-mono`}>{fmtPct(r.issuer_share_pct, 2)}</td>
                         <td
                           className={`${cx.td} font-mono`}

@@ -156,3 +156,41 @@ test('H4: SupplyTab onchainSum excludes bridged tier rows to prevent double-coun
   const supplySrc = readFileSync(join(dir, '../src/opendata/stablecoin/SupplyTab.tsx'), 'utf8');
   assert.ok(supplySrc.includes('sumVerifiedNativeOnchain('), 'SupplyTab must use sumVerifiedNativeOnchain');
 });
+
+test('S-C1, S-H7, S-M4: format.ts stays zero-import, negative EUR formats as -€, Controls flags unverified RPCs, and Peg/Overview/Chains/Reserves guard edge states', () => {
+  const dir = dirname(fileURLToPath(import.meta.url));
+  const fmtSrc = readFileSync(join(dir, '../src/opendata/stablecoin/format.ts'), 'utf8');
+  assert.ok(!/^\s*import\s/m.test(fmtSrc), 'stablecoin/format.ts must remain strictly zero-import');
+
+  assert.equal(fmtNative(-5_000_000, 'EUR'), '-€5.00M');
+  assert.equal(fmtNative(-5_000_000, 'USD'), '-$5.00M');
+  assert.equal(fmtMoney(-5_000_000, 'EUR', 0), '-€5.00M');
+
+  const controlTableSrc = readFileSync(join(dir, '../src/opendata/stablecoin/ControlTable.tsx'), 'utf8');
+  const controlsTabSrc = readFileSync(join(dir, '../src/opendata/stablecoin/ControlsTab.tsx'), 'utf8');
+  const pegSrc = readFileSync(join(dir, '../src/opendata/stablecoin/PegTab.tsx'), 'utf8');
+  const overviewSrc = readFileSync(join(dir, '../src/opendata/stablecoin/OverviewTab.tsx'), 'utf8');
+  const chainsSrc = readFileSync(join(dir, '../src/opendata/stablecoin/ChainsTab.tsx'), 'utf8');
+  const reservesSrc = readFileSync(join(dir, '../src/opendata/stablecoin/ReservesTab.tsx'), 'utf8');
+
+  assert.ok(
+    controlTableSrc.includes('RPC Error') &&
+      controlTableSrc.includes('Unverified') &&
+      controlsTabSrc.includes('data.stale'),
+    'ControlTable and ControlsTab must surface RPC Error / Unverified states rather than masking stale RPCs as Normal',
+  );
+  assert.ok(
+    pegSrc.includes('peg.history_error') &&
+      pegSrc.includes('Number.isFinite(v.min)') &&
+      pegSrc.includes('lt: b.max') &&
+      pegSrc.includes('day >= x.date && day <= (x.end_date || x.date)'),
+    'PegTab must surface history_error, guard NaN axis bounds, use half-open gte/lt heatmap bins, and match multi-day depeg annotations',
+  );
+  assert.ok(
+    !overviewSrc.includes('r.issuer_circulating_native ?? r.aggregator_circulating_native') &&
+      chainsSrc.includes('· DefiLlama') &&
+      chainsSrc.includes('onchain.supply_events') &&
+      reservesSrc.includes('r.entity || r.as_of || r.source_url'),
+    'OverviewTab must keep supply history methodology consistent, ChainsTab must badge DefiLlama fallbacks and render supply_events, and ReservesTab must guard empty regime metadata',
+  );
+});

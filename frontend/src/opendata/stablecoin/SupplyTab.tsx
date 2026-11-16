@@ -183,12 +183,31 @@ function migrationOption(theme: Theme, a: StableSupplyAsset) {
 // Issuer daily rows needed before the chart defaults to the issuer source.
 const MIN_ISSUER_DAYS = 7;
 
-function AssetSupply({ a, matrix, watchlist }: { a: StableSupplyAsset; matrix: StableMatrixRow[]; watchlist: StableWatchlist | null }) {
+function AssetSupply({
+  a,
+  matrix,
+  watchlist,
+  historyError,
+}: {
+  a: StableSupplyAsset;
+  matrix: StableMatrixRow[];
+  watchlist: StableWatchlist | null;
+  historyError?: boolean;
+}) {
   const theme = useStableTheme();
   const [source, setSource] = useState<Source | null>(null); // null: automatic
   const issuerDays = a.history.filter(d => d.issuer_circulating_native !== null).length;
   const effSource: Source = source ?? (issuerDays >= MIN_ISSUER_DAYS ? 'issuer' : 'aggregator');
-  const rowsWithMigration = a.chains.some(r => delta7d(r) !== null);
+  const hasSupplyPoints = a.history.some(
+    d => (effSource === 'issuer' ? d.issuer_circulating_native : d.aggregator_circulating_native) !== null,
+  );
+  const hasPositiveChainSupply = a.chains.some(
+    r => (r.issuer_circulating_native ?? r.aggregator_circulating_native ?? 0) > 0,
+  );
+  const rowsWithMigration = a.chains.some(r => {
+    const d = delta7d(r);
+    return d !== null && Math.abs(d) > 0;
+  });
   const eur = a.asset === 'eurc' && watchlist ? watchlist.rows.filter(r => r.numeraire === 'EUR') : [];
   const eurStats = computeEurMarketStats(eur);
   return (
@@ -232,7 +251,17 @@ function AssetSupply({ a, matrix, watchlist }: { a: StableSupplyAsset; matrix: S
         }
       >
         {a.history.length === 0 ? (
-          <ColdState>Loading history: the DefiLlama bootstrap runs at boot.</ColdState>
+          historyError ? (
+            <ErrorNote message="Historical supply series could not be read from SQLite." />
+          ) : (
+            <ColdState>Loading history: the DefiLlama bootstrap runs at boot.</ColdState>
+          )
+        ) : !hasSupplyPoints ? (
+          <ColdState>
+            {effSource === 'issuer'
+              ? 'No daily issuer snapshots stored for this window yet — switch to DefiLlama above.'
+              : 'No daily supply points stored for this window yet.'}
+          </ColdState>
         ) : (
           <>
             {effSource === 'aggregator' && issuerDays < MIN_ISSUER_DAYS && (
@@ -264,7 +293,7 @@ function AssetSupply({ a, matrix, watchlist }: { a: StableSupplyAsset; matrix: S
             />
           }
         >
-          {a.chains.length === 0 ? <ColdState>Waiting for the first supply sample.</ColdState> : <ReactECharts option={treemapOption(theme, a)} notMerge style={{ height: 300 }} />}
+          {!hasPositiveChainSupply ? <ColdState>Waiting for the first supply sample.</ColdState> : <ReactECharts option={treemapOption(theme, a)} notMerge style={{ height: 300 }} />}
         </Panel>
         <Panel
           title="Chain migration (7 days)"
@@ -489,8 +518,9 @@ export default function SupplyTab({
   const poll = usePolling(
     () => fetchStableSupply(asset, range),
     60_000,
-    `stable-supply-${asset}-${range}-${refreshTick}-${matrixHasSupply ? 'warm' : 'cold'}`,
+    `stable-supply-${asset}-${range}-${matrixHasSupply ? 'warm' : 'cold'}`,
     active,
+    refreshTick,
   );
   const data = poll.data;
   if (!data) {
@@ -500,6 +530,9 @@ export default function SupplyTab({
   return (
     <div className="space-y-6">
       {poll.error && <ErrorNote message={poll.error} />}
+      {data.history_error && (
+        <ErrorNote message="Historical supply series could not be loaded from SQLite; showing live supply snapshots only." />
+      )}
       {data.warming_up && <ColdState>Waiting for the first supply sample (DefiLlama, Circle, Tether and RPC reads start at boot).</ColdState>}
       <Panel
         title="Supply signals"
@@ -508,7 +541,7 @@ export default function SupplyTab({
         <SignalMatrix rows={rows} only={['S4', 'S10', 'S12', 'S13']} />
       </Panel>
       {data.assets.map(a => (
-        <AssetSupply key={a.asset} a={a} matrix={matrix} watchlist={watchlist} />
+        <AssetSupply key={a.asset} a={a} matrix={matrix} watchlist={watchlist} historyError={data.history_error} />
       ))}
     </div>
   );

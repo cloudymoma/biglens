@@ -34,6 +34,7 @@ import { downloadCsv, fmtPct, fmtUSD } from '../common/format';
 import { fmtBTCFromSats } from './format';
 
 interface MiningTabProps {
+  active?: boolean;
   bqControl: BitcoinBigQueryControl;
   bigquery: BtcMetaBigQuery | null;
   refreshTick: number;
@@ -54,16 +55,19 @@ function ConcentrationChip({
   metric: BtcConcentrationMetric;
   formatValue: (v: number) => string;
 }) {
+  const hasDenom = metric.denominator > 0;
   return (
     <div className="rounded-lg border border-zinc-800/80 bg-zinc-900/60 p-3">
       <div className="flex items-center justify-between gap-2">
         <span className="text-[11px] font-medium text-zinc-400">{label}</span>
         <span className="font-mono text-sm font-bold text-amber-300">
-          {formatValue(metric.value)}
+          {hasDenom ? formatValue(metric.value) : '—'}
         </span>
       </div>
       <div className="mt-1 text-[11px] text-zinc-400">
-        {metric.denominator.toLocaleString()} {metric.unit} ({metric.coverage_pct.toFixed(1)}% coverage)
+        {hasDenom
+          ? `${metric.denominator.toLocaleString()} ${metric.unit} (${metric.coverage_pct.toFixed(1)}% coverage)`
+          : 'Denominator unavailable'}
       </div>
       <div className="mt-0.5 text-[10px] text-zinc-500">
         Method: {metric.method}
@@ -77,12 +81,14 @@ function NumberInput({
   unit,
   value,
   onChange,
+  onBlur,
   width = 'w-24',
 }: {
   label: string;
   unit: string;
   value: string;
   onChange: (v: string) => void;
+  onBlur?: () => void;
   width?: string;
 }) {
   return (
@@ -94,6 +100,7 @@ function NumberInput({
         step="any"
         value={value}
         onChange={e => onChange(e.target.value)}
+        onBlur={onBlur}
         className={`${width} rounded-lg border border-zinc-800 bg-zinc-900 px-2.5 py-1.5 text-xs text-white focus:border-zinc-600 focus:outline-none`}
       />
       <span className="text-zinc-500">{unit}</span>
@@ -101,9 +108,10 @@ function NumberInput({
   );
 }
 
-export default function MiningTab({ bqControl, bigquery, refreshTick }: MiningTabProps) {
+export default function MiningTab({ active = true, bqControl, bigquery, refreshTick }: MiningTabProps) {
   const [period, setPeriod] = useState<BtcMiningPeriod>('1y');
   const [priceOverride, setPriceOverride] = useState<string>('');
+  const [priceTouched, setPriceTouched] = useState<boolean>(false);
   const [elecStr, setElecStr] = useState<string>('0.06');
   const [pueStr, setPueStr] = useState<string>('1.05');
   const [poolFeeStr, setPoolFeeStr] = useState<string>('1');
@@ -113,7 +121,9 @@ export default function MiningTab({ bqControl, bigquery, refreshTick }: MiningTa
   const miningPoll = usePolling<BtcMiningData>(
     fetchMining,
     600_000,
-    `btc-mining-${period}-${refreshTick}`,
+    `btc-mining-${period}`,
+    active,
+    refreshTick,
   );
 
   const data = miningPoll.data;
@@ -141,11 +151,13 @@ export default function MiningTab({ bqControl, bigquery, refreshTick }: MiningTa
   }
 
   const defaultPrice = data.price_usd ?? 0;
-  const effectivePrice =
-    priceOverride.trim() !== ''
+  const effectivePrice = priceTouched
+    ? priceOverride.trim() !== ''
       ? Math.max(0, parseFloat(priceOverride) || 0)
-      : defaultPrice;
-  const elec = Math.max(0, parseFloat(elecStr) || 0);
+      : 0
+    : defaultPrice;
+  const parsedElec = parseFloat(elecStr);
+  const elec = elecStr.trim() === '' || Number.isNaN(parsedElec) ? Number.NaN : Math.max(0, parsedElec);
   const assumptions: Assumptions = {
     pue: Math.max(1, parseFloat(pueStr) || 1.05),
     poolFeePct: Math.min(99, Math.max(0, parseFloat(poolFeeStr) || 0)),
@@ -158,7 +170,7 @@ export default function MiningTab({ bqControl, bigquery, refreshTick }: MiningTa
 
   const nowBtcPerPH = data.hashprice_now?.btc_per_ph_day ?? 0;
   const newestRig = RIGS[RIGS.length - 1];
-  const satsPerThDay = btcPerThDay(nowBtcPerPH, assumptions.poolFeePct) * 1e8;
+  const satsPerThDay = btcPerThDay(nowBtcPerPH, 0) * 1e8;
 
   const latestChain =
     data.chain && data.chain.length > 0 ? data.chain[data.chain.length - 1] : null;
@@ -329,6 +341,7 @@ export default function MiningTab({ bqControl, bigquery, refreshTick }: MiningTa
         >
           <ReactECharts
             style={{ height: 280 }}
+            notMerge
             option={{
               tooltip: { trigger: 'axis', ...CHART_TOOLTIP },
               legend: { textStyle: { color: '#a1a1aa', fontSize: 11 }, top: 0 },
@@ -410,6 +423,7 @@ export default function MiningTab({ bqControl, bigquery, refreshTick }: MiningTa
         >
           <ReactECharts
             style={{ height: 280 }}
+            notMerge
             option={{
               tooltip: { trigger: 'axis', ...CHART_TOOLTIP },
               legend: { textStyle: { color: '#a1a1aa', fontSize: 11 }, top: 0 },
@@ -572,6 +586,7 @@ export default function MiningTab({ bqControl, bigquery, refreshTick }: MiningTa
                 </div>
                 <ReactECharts
                   style={{ height: 220 }}
+                  notMerge
                   option={{
                     tooltip: { trigger: 'item', ...CHART_TOOLTIP },
                     legend: {
@@ -597,7 +612,7 @@ export default function MiningTab({ bqControl, bigquery, refreshTick }: MiningTa
                   Client Implementations (Core vs Knots)
                 </div>
                 <div className="space-y-2.5 pt-1">
-                  {data.nodes.clients.map(c => (
+                  {(data.nodes.clients ?? []).map(c => (
                     <div key={c.label} className="space-y-1">
                       <div className="flex items-center justify-between text-xs">
                         <span className="text-zinc-200">{c.label}</span>
@@ -621,7 +636,7 @@ export default function MiningTab({ bqControl, bigquery, refreshTick }: MiningTa
                   Bitcoin Core Major Versions
                 </div>
                 <div className="space-y-2 pt-1">
-                  {data.nodes.core_versions.slice(0, 6).map(v => (
+                  {(data.nodes.core_versions ?? []).slice(0, 6).map(v => (
                     <div key={v.label} className="space-y-1">
                       <div className="flex items-center justify-between text-xs">
                         <span className="font-mono text-zinc-200">{v.label}</span>
@@ -643,7 +658,7 @@ export default function MiningTab({ bqControl, bigquery, refreshTick }: MiningTa
 
             {/* World Choropleth Map */}
             <NodeMap
-              countries={data.nodes.countries}
+              countries={data.nodes.countries ?? []}
               clearnetTotal={data.nodes.clearnet}
             />
 
@@ -666,7 +681,7 @@ export default function MiningTab({ bqControl, bigquery, refreshTick }: MiningTa
                   </tr>
                 </thead>
                 <tbody>
-                  {data.nodes.asns.slice(0, 12).map(a => (
+                  {(data.nodes.asns ?? []).slice(0, 12).map(a => (
                     <tr key={a.asn} className="border-b border-zinc-800/30">
                       <td className="py-1.5 font-mono text-zinc-400">AS{a.asn}</td>
                       <td className="py-1.5 text-zinc-200">{a.org || '—'}</td>
@@ -825,8 +840,16 @@ export default function MiningTab({ bqControl, bigquery, refreshTick }: MiningTa
             <NumberInput
               label="BTC price"
               unit="USD"
-              value={priceOverride !== '' ? priceOverride : String(defaultPrice || '')}
-              onChange={setPriceOverride}
+              value={priceTouched ? priceOverride : defaultPrice > 0 ? String(defaultPrice) : ''}
+              onChange={v => {
+                setPriceTouched(true);
+                setPriceOverride(v);
+              }}
+              onBlur={() => {
+                if (priceOverride.trim() === '') {
+                  setPriceTouched(false);
+                }
+              }}
               width="w-28"
             />
             <NumberInput
@@ -874,11 +897,12 @@ export default function MiningTab({ bqControl, bigquery, refreshTick }: MiningTa
                 {tableRigs.map(rig => {
                   const be = breakEvenKwh(nowBtcPerPH, rig.jth, effectivePrice, assumptions);
                   const cost = costPerBtc(nowBtcPerPH, rig.jth, elec, assumptions);
+                  const validCost = Number.isFinite(cost) && cost >= 0;
                   const margin =
-                    effectivePrice > 0 && cost > 0
+                    effectivePrice > 0 && validCost
                       ? ((effectivePrice - cost) / effectivePrice) * 100
-                      : 0;
-                  const profitable = effectivePrice > 0 && be >= elec;
+                      : Number.NaN;
+                  const profitable = effectivePrice > 0 && Number.isFinite(elec) && be >= elec;
                   return (
                     <tr key={rig.name} className="border-b border-zinc-800/30">
                       <td className="py-2 text-zinc-200">
@@ -898,13 +922,13 @@ export default function MiningTab({ bqControl, bigquery, refreshTick }: MiningTa
                         {effectivePrice > 0 && nowBtcPerPH > 0 ? `$${be.toFixed(3)}/kWh` : '—'}
                       </td>
                       <td className="py-2 text-right font-mono text-zinc-200">
-                        {cost > 0 ? `$${fmtNum(cost)}` : '—'}
+                        {validCost ? `$${fmtNum(cost)}` : '—'}
                       </td>
                       <td
                         className="py-2 text-right font-mono"
-                        style={{ color: margin >= 0 ? '#22c55e' : '#ef4444' }}
+                        style={{ color: Number.isFinite(margin) && margin >= 0 ? '#22c55e' : '#ef4444' }}
                       >
-                        {effectivePrice > 0 && cost > 0
+                        {Number.isFinite(margin)
                           ? `${margin >= 0 ? '+' : ''}${margin.toFixed(1)}%`
                           : '—'}
                       </td>

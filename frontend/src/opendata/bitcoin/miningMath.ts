@@ -1,4 +1,4 @@
-import { BTC_COLOR } from '../crypto/shared';
+const BTC_COLOR = '#f7931a';
 
 export interface RigSpec {
   name: string;
@@ -47,6 +47,8 @@ export function breakEvenKwh(
 }
 
 // Electricity cost ($) to net one whole BTC with a rig of efficiency jth.
+// Zero electricity cost ($0/kWh, e.g. stranded/curtailed power) returns 0;
+// invalid inputs return NaN so callers can render "—" without conflating $0.
 export function costPerBtc(
   btcPerPHDay: number,
   jth: number,
@@ -54,6 +56,8 @@ export function costPerBtc(
   a: Assumptions,
 ): number {
   const perDay = btcPerThDay(btcPerPHDay, a.poolFeePct);
-  if (perDay <= 0 || jth <= 0 || a.pue <= 0 || elecKwhUsd <= 0) return 0;
+  if (perDay <= 0 || jth <= 0 || a.pue <= 0 || elecKwhUsd < 0 || !Number.isFinite(elecKwhUsd)) {
+    return Number.NaN;
+  }
   return ((KWH_PER_JTH_DAY * jth * a.pue) / perDay) * elecKwhUsd;
 }

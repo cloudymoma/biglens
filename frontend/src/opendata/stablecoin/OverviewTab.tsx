@@ -97,7 +97,15 @@ function supplyOption(theme: 'light' | 'dark', series: { asset: string; days: St
   const ax = axisStyle(theme);
   const days = [...new Set(series.flatMap(s => s.days.map(d => d.day)))].sort();
   const byDay = (s: { days: StableSupplyDay[] }) => new Map(s.days.map(d => [d.day, d]));
-  const mixed = units === 'native' && series.some(s => s.asset === 'eurc') && series.some(s => s.asset !== 'eurc');
+  const hasNonEurc = series.some(s => s.asset !== 'eurc');
+  const hasEurcSupply = series.some(
+    s =>
+      s.asset === 'eurc' &&
+      s.days.some(d => (units === 'usd' ? d.aggregator_circulating_usd : d.aggregator_circulating_native) != null),
+  );
+  const hasEurcBars =
+    hasNonEurc && series.some(s => s.asset === 'eurc' && s.days.some(d => d.aggregator_change_native != null));
+  const mixed = units === 'native' && hasEurcSupply && hasNonEurc;
   const top = series.map(s => {
     const m = byDay(s);
     const native = s.asset === 'eurc' && mixed;
@@ -113,7 +121,7 @@ function supplyOption(theme: 'light' | 'dark', series: { asset: string; days: St
       data: days.map(d => {
         const r = m.get(d);
         if (!r) return null;
-        return units === 'usd' ? r.aggregator_circulating_usd : (r.issuer_circulating_native ?? r.aggregator_circulating_native);
+        return units === 'usd' ? r.aggregator_circulating_usd : r.aggregator_circulating_native;
       }),
     };
   });
@@ -123,7 +131,7 @@ function supplyOption(theme: 'light' | 'dark', series: { asset: string; days: St
       name: `${s.asset.toUpperCase()} net issuance`,
       type: 'bar',
       xAxisIndex: 1,
-      yAxisIndex: s.asset === 'eurc' && series.length > 1 ? 3 : 2,
+      yAxisIndex: s.asset === 'eurc' && hasEurcBars ? 3 : 2,
       color: ASSET_COLOR[s.asset],
       data: days.map(d => m.get(d)?.aggregator_change_native ?? null),
     };
@@ -160,8 +168,8 @@ function supplyOption(theme: 'light' | 'dark', series: { asset: string; days: St
     },
     legend: { ...base.legend, type: 'scroll' },
     grid: [
-      { left: 64, right: mixed || series.length > 1 ? 64 : 24, top: 30, height: '52%' },
-      { left: 64, right: series.length > 1 ? 64 : 24, top: '72%', height: '18%' },
+      { left: 64, right: mixed || hasEurcBars ? 64 : 24, top: 30, height: '52%' },
+      { left: 64, right: mixed || hasEurcBars ? 64 : 24, top: '72%', height: '18%' },
     ],
     xAxis: [
       { type: 'category', data: days, gridIndex: 0, ...ax, axisLabel: { show: false } },
@@ -183,17 +191,17 @@ function supplyOption(theme: 'light' | 'dark', series: { asset: string; days: St
         position: 'right',
         ...ax,
         splitLine: { show: false },
-        axisLabel: { ...ax.axisLabel, formatter: (v: number) => `€${fmtNative(v, '').trim()}` },
+        axisLabel: { ...ax.axisLabel, formatter: (v: number) => fmtMoney(v, 'EUR', 0) },
       },
       { type: 'value', gridIndex: 1, ...ax, axisLabel: { ...ax.axisLabel, formatter: (v: number) => fmtNative(v, '').trim() } },
       {
         type: 'value',
         gridIndex: 1,
-        show: series.length > 1,
+        show: hasEurcBars,
         position: 'right',
         ...ax,
         splitLine: { show: false },
-        axisLabel: { ...ax.axisLabel, formatter: (v: number) => `€${fmtNative(v, '').trim()}` },
+        axisLabel: { ...ax.axisLabel, formatter: (v: number) => fmtMoney(v, 'EUR', 0) },
       },
     ],
     series: [...top, ...bars],

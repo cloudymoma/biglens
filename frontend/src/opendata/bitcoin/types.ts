@@ -315,6 +315,7 @@ export interface BtcCoinageDay {
   date: string;
   spent_sats: number;
   cdd_sat_days: number;
+  cdd_sat_days_str?: string;
   cdd_btc_days: number;
   dormancy_days: number;
   revived_1y_sats: number;

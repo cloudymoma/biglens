@@ -79,7 +79,8 @@ export default function StablecoinDashboard() {
   const wasBqRunningRef = useRef(false);
 
   // Deep links (§7.3): the view lives in the query string, written with
-  // replaceState whenever it changes (an external-system sync, no state set).
+  // replaceState whenever it changes (an external-system sync, no state set),
+  // and stays synchronized with browser Back/Forward navigation.
   useEffect(() => {
     const q = new URLSearchParams(window.location.search);
     q.set('dataset', 'stablecoin');
@@ -93,8 +94,9 @@ export default function StablecoinDashboard() {
   // browser tab is hidden (§7.1). While a BigQuery job is running, /meta
   // polls every 5 s under the same key (keeping existing UI data mounted)
   // until running becomes false, then reloads the tabs once.
-  const fetchMeta = useCallback(async () => {
+  const fetchMeta = useCallback(async (signal?: AbortSignal) => {
     const meta = await fetchStableMeta();
+    if (signal?.aborted) return meta;
     const running = Object.values(meta.bigquery.statuses ?? {}).some(s => Boolean(s.running));
     if (wasBqRunningRef.current && !running) {
       setRefreshTick(t => t + 1);
@@ -103,18 +105,37 @@ export default function StablecoinDashboard() {
     setBqRunning(running);
     return meta;
   }, []);
-  const livePoll = usePolling(fetchStableLive, 60_000, `stable-live-${refreshTick}`);
+  const livePoll = usePolling(fetchStableLive, 60_000, 'stable-live', true, refreshTick);
   const liveWarm = `${livePoll.data && !livePoll.data.warming_up ? 's1' : 's0'}-${livePoll.data && !livePoll.data.peg_warming_up ? 'p1' : 'p0'}`;
-  const metaPoll = usePolling(fetchMeta, bqRunning ? 5_000 : 60_000, `stable-meta-${refreshTick}-${metaTick}-${liveWarm}`);
+  const metaPoll = usePolling(fetchMeta, bqRunning ? 5_000 : 60_000, 'stable-meta', true, `${refreshTick}-${metaTick}-${liveWarm}`);
   const [overviewRange, setOverviewRange] = useState<StableRange>(() => effectiveRange('overview', view.range) ?? '90d');
   const overviewPoll = usePolling(
     () => fetchStableOverview(overviewRange),
     60_000,
-    `stable-overview-${overviewRange}-${refreshTick}-${liveWarm}`,
+    `stable-overview-${overviewRange}`,
+    true,
+    `${refreshTick}-${liveWarm}`,
   );
 
+  useEffect(() => {
+    const onPopState = () => {
+      const next = parseView(window.location.search);
+      setView(next);
+      setMounted(m => (m[next.tab] ? m : { ...m, [next.tab]: true }));
+      if (next.tab === 'overview' && next.range) {
+        setOverviewRange(next.range);
+      }
+    };
+    window.addEventListener('popstate', onPopState);
+    return () => window.removeEventListener('popstate', onPopState);
+  }, []);
+
   const selectTab = (tab: StableTab) => {
-    setView(v => ({ ...v, tab, range: effectiveRange(tab, v.range) }));
+    setView(v => ({
+      ...v,
+      tab,
+      range: tab === 'overview' ? overviewRange : effectiveRange(tab, v.range),
+    }));
     setMounted(m => (m[tab] ? m : { ...m, [tab]: true }));
   };
   const toggleTheme = () => {

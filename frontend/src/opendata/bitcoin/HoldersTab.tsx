@@ -40,11 +40,13 @@ const AGE_BANDS: { key: string; label: string; color: string }[] = [
 ];
 
 export default function HoldersTab({
+  active = true,
   days,
   bqControl,
   bigquery,
   refreshTick,
 }: {
+  active?: boolean;
   days: number;
   bqControl: BitcoinBigQueryControl;
   bigquery: BtcMetaBigQuery | null;
@@ -60,7 +62,7 @@ export default function HoldersTab({
   const [baselineErr, setBaselineErr] = useState<string | null>(null);
 
   const fetchHolders = useCallback(() => fetchBitcoinHolders(days), [days]);
-  const holdersPoll = usePolling(fetchHolders, 0, `btc-holders-${days}-${refreshTick}`);
+  const holdersPoll = usePolling(fetchHolders, 0, `btc-holders-${days}`, active, refreshTick);
 
   const fetchOnchain = useCallback(async () => {
     const res = await fetchBitcoinOnchainHolders(days);
@@ -76,16 +78,19 @@ export default function HoldersTab({
   const onchainPoll = usePolling(
     fetchOnchain,
     onchainPollInterval,
-    `btc-onchain-holders-${days}-${refreshTick}`,
-    bqControl.show,
+    `btc-onchain-holders-${days}`,
+    active && bqControl.show,
+    refreshTick,
   );
 
   const holdersData = holdersPoll.data;
   const flows = holdersData?.flows ?? [];
   const latestFlow = flows.length > 0 ? flows[flows.length - 1] : null;
-  const net7dUSD = flows
-    .slice(-7)
-    .reduce((acc, r) => acc + (r.net_flow_usd ?? 0), 0);
+  const recentValidFlows = flows.slice(-7).filter(r => r.net_flow_usd != null);
+  const net7dUSD =
+    recentValidFlows.length > 0
+      ? recentValidFlows.reduce((acc, r) => acc + (r.net_flow_usd ?? 0), 0)
+      : null;
   const treasuries = holdersData?.treasuries ?? null;
 
   const onchainData = onchainPoll.data;
@@ -561,6 +566,43 @@ export default function HoldersTab({
     );
   };
 
+  const exportCoinageCsv = () => {
+    if (!coinageRows.length) return;
+    downloadCsv(
+      `bitcoin-coinage-${days}d.csv`,
+      [
+        'date',
+        'spent_sats',
+        'cdd_sat_days',
+        'cdd_btc_days',
+        'dormancy_days',
+        'revived_1y_sats',
+        'revived_2y_sats',
+        'revived_5y_sats',
+        'sopr',
+        'sopr_adjusted',
+        'sopr_sth',
+        'sopr_lth',
+        'blocked',
+      ],
+      coinageRows.map(r => [
+        r.date,
+        r.spent_sats,
+        r.cdd_sat_days_str ?? String(r.cdd_sat_days),
+        r.cdd_btc_days.toFixed(4),
+        r.dormancy_days.toFixed(4),
+        r.revived_1y_sats,
+        r.revived_2y_sats,
+        r.revived_5y_sats,
+        r.sopr != null ? r.sopr.toFixed(4) : '',
+        r.sopr_adjusted != null ? r.sopr_adjusted.toFixed(4) : '',
+        r.sopr_sth != null ? r.sopr_sth.toFixed(4) : '',
+        r.sopr_lth != null ? r.sopr_lth.toFixed(4) : '',
+        r.blocked ?? '',
+      ]),
+    );
+  };
+
   const exportWhalesCsv = () => {
     if (!whales.length) return;
     downloadCsv(
@@ -610,10 +652,10 @@ export default function HoldersTab({
           <div className="text-xs text-zinc-400">7D Exchange Net Flow</div>
           <div
             className={`mt-1.5 font-mono text-lg font-semibold ${
-              net7dUSD < 0 ? 'text-emerald-400' : 'text-rose-400'
+              net7dUSD == null ? 'text-zinc-400' : net7dUSD < 0 ? 'text-emerald-400' : 'text-rose-400'
             }`}
           >
-            {flows.length > 0 ? fmtUSD(net7dUSD) : '—'}
+            {net7dUSD != null ? fmtUSD(net7dUSD) : '—'}
           </div>
           <div className="mt-1 text-[11px] text-zinc-500">Rolling 7-day net USD flow</div>
         </div>
@@ -935,6 +977,25 @@ export default function HoldersTab({
                         >
                           {baselineBusy ? 'Building...' : 'Confirm & Build'}
                         </button>
+                        <button
+                          type="button"
+                          disabled={baselineBusy}
+                          onClick={handleDryRunBaseline}
+                          className="rounded-md border border-zinc-700 bg-zinc-800/80 px-2 py-1 text-[11px] font-medium text-amber-300 hover:border-zinc-600 hover:text-amber-200 disabled:opacity-50"
+                        >
+                          Re-estimate
+                        </button>
+                        <button
+                          type="button"
+                          disabled={baselineBusy}
+                          onClick={() => {
+                            setBaselinePlan(null);
+                            setBaselineErr(null);
+                          }}
+                          className="rounded-md border border-zinc-700 bg-zinc-800/80 px-2 py-1 text-[11px] text-zinc-300 hover:border-zinc-600 hover:text-zinc-100 disabled:opacity-50"
+                        >
+                          Cancel
+                        </button>
                       </div>
                     )}
                     {baselineErr && <span className="text-[11px] text-rose-400">{baselineErr}</span>}
@@ -992,7 +1053,9 @@ export default function HoldersTab({
                   <div className="text-xs text-zinc-400">Latest SOPR (All / aSOPR)</div>
                   <div className="mt-1.5 font-mono text-lg font-semibold text-zinc-100">
                     {latestCoinage?.sopr != null
-                      ? `${latestCoinage.sopr.toFixed(4)} / ${(latestCoinage.sopr_adjusted ?? 0).toFixed(4)}`
+                      ? `${latestCoinage.sopr.toFixed(4)} / ${
+                          latestCoinage.sopr_adjusted != null ? latestCoinage.sopr_adjusted.toFixed(4) : '—'
+                        }`
                       : 'Blocked'}
                   </div>
                   <div className="mt-1 text-[11px] text-zinc-500">
@@ -1007,7 +1070,20 @@ export default function HoldersTab({
 
               <div className="grid grid-cols-1 gap-6 lg:grid-cols-2">
                 <Panel
-                  title="Coin Days Destroyed (CDD) & Dormancy"
+                  title={
+                    <span className="inline-flex items-center gap-2">
+                      <span>Coin Days Destroyed (CDD) &amp; Dormancy</span>
+                      <button
+                        type="button"
+                        onClick={exportCoinageCsv}
+                        disabled={coinageRows.length === 0}
+                        className="inline-flex items-center gap-1 rounded-md border border-zinc-700/80 bg-zinc-800/70 px-2 py-0.5 text-[11px] font-normal text-zinc-300 hover:text-zinc-100 disabled:opacity-40"
+                      >
+                        <Download className="h-3 w-3" />
+                        <span>CSV</span>
+                      </button>
+                    </span>
+                  }
                   note="Exact satoshi-day destruction (negative midnight-inversion ages clamped to 0)"
                 >
                   <ReactECharts option={cddDormancyOption} style={{ height: 280 }} notMerge />

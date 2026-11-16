@@ -167,4 +167,82 @@ test('README Bitcoin section documents the BigQuery jobs panel, Run now, cost no
   );
 });
 
+test('UTXO baseline UI calls send X-BigLens-Action: bitcoin-bq and HoldersTab exposes Re-estimate recovery', async () => {
+  const { confirmBitcoinBaseline, dryRunBitcoinBaseline } = await import('../src/opendata/bitcoin/api.ts');
+  const holdersSrc = readBitcoinSrc('HoldersTab.tsx');
+
+  const calls: { url: string; body: unknown; headers: Record<string, string> }[] = [];
+  const fakePost = async <T>(url: string, body: unknown, config?: { headers?: Record<string, string> }): Promise<{ data: T }> => {
+    calls.push({ url, body, headers: config?.headers ?? {} });
+    if ((body as { action?: string })?.action === 'dry_run') {
+      return {
+        data: {
+          as_of: '2026-10-18',
+          estimated_bytes: 737981235200,
+          estimated_gib: 687.3,
+          estimated_usd: 4.2,
+          token: 'tok-123',
+        } as T,
+      };
+    }
+    return { data: { available: false, building: true } as T };
+  };
+
+  const plan = await dryRunBitcoinBaseline(fakePost);
+  assert.equal(plan.token, 'tok-123');
+  await confirmBitcoinBaseline(plan.token!, fakePost);
+
+  assert.equal(calls.length, 2);
+  assert.equal(calls[0].headers['X-BigLens-Action'], 'bitcoin-bq');
+  assert.equal(calls[1].headers['X-BigLens-Action'], 'bitcoin-bq');
+  assert.deepEqual(calls[1].body, { action: 'confirm', token: 'tok-123' });
+
+  assert.ok(
+    holdersSrc.includes('Re-estimate') &&
+      holdersSrc.includes('cdd_sat_days_str') &&
+      !holdersSrc.includes("(latestCoinage.sopr_adjusted ?? 0).toFixed(4)"),
+    'HoldersTab must offer Re-estimate on baseline plans, export cdd_sat_days_str, and never format null sopr_adjusted as 0.0000',
+  );
+});
+
+test('BigQueryJobsPanel locks concurrent Run now dry-runs, BitcoinDashboard pauses hidden tabs, NodeMap validates GeoJSON, and costPerBtc supports $0/kWh', async () => {
+  const { isValidWorldGeoJSON } = await import('../src/opendata/bitcoin/format.ts');
+  const { btcPerThDay, costPerBtc } = await import('../src/opendata/bitcoin/miningMath.ts');
+
+  assert.equal(isValidWorldGeoJSON(null), false);
+  assert.equal(isValidWorldGeoJSON({ type: 'FeatureCollection', features: [] }), false);
+  assert.equal(isValidWorldGeoJSON({ type: 'FeatureCollection', features: [{}] }), true);
+
+  // $0/kWh (stranded/curtailed power) produces $0 cost, whereas negative or missing inputs return NaN.
+  assert.equal(costPerBtc(0.00045, 17.5, 0, { pue: 1.05, poolFeePct: 1 }), 0);
+  assert.ok(Number.isNaN(costPerBtc(0.00045, 17.5, -0.01, { pue: 1.05, poolFeePct: 1 })));
+  assert.ok(Number.isNaN(costPerBtc(0, 17.5, 0.06, { pue: 1.05, poolFeePct: 1 })));
+  assert.equal(btcPerThDay(0.00045, 0) * 1e8, 45);
+
+  const panelSrc = readBitcoinSrc('BigQueryJobsPanel.tsx');
+  const dashSrc = readBitcoinSrc('BitcoinDashboard.tsx');
+  const overviewSrc = readBitcoinSrc('OverviewTab.tsx');
+  const miningSrc = readBitcoinSrc('MiningTab.tsx');
+  const lockedSrc = readBitcoinSrc('BigQueryLocked.tsx');
+
+  assert.ok(
+    panelSrc.includes('estimatingJob !== null') &&
+      panelSrc.includes('pendingEst !== null') &&
+      panelSrc.includes('estimateSeqRef'),
+    'BigQueryJobsPanel must lock all Run now buttons while an estimate or confirmation dialog is active',
+  );
+  assert.ok(
+    dashSrc.includes("'btc-meta'") &&
+      dashSrc.includes("active={activeTab === 'overview'}") &&
+      dashSrc.includes("active={activeTab === 'mining'}"),
+    'BitcoinDashboard must keep /meta key stable across refreshes and pause hidden tab pollers via active prop',
+  );
+  assert.ok(
+    overviewSrc.includes('logSafe(') &&
+      miningSrc.includes('(data.nodes.core_versions ?? [])') &&
+      lockedSrc.includes('Scheduled BigQuery sync is enabled'),
+    'OverviewTab must guard log-axis series, MiningTab must null-coalesce node buckets, and BigQueryLocked must render scheduled cold-start copy',
+  );
+});
+
 

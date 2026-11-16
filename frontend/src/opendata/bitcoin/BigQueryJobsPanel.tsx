@@ -180,6 +180,20 @@ export default function BigQueryJobsPanel({
   const triggerBtnRefs = useRef<Record<string, HTMLButtonElement | null>>({});
   const lastTriggerJobRef = useRef<string | null>(null);
   const wasRunningRef = useRef<Record<string, boolean>>({});
+  const estimateSeqRef = useRef(0);
+
+  useEffect(() => {
+    return () => {
+      estimateSeqRef.current += 1;
+    };
+  }, []);
+
+  const cancelPendingEstimate = () => {
+    if (confirmingRun) return;
+    estimateSeqRef.current += 1;
+    setEstimatingJob(null);
+    setPendingEst(null);
+  };
 
   // Open/close the native <dialog> and manage keyboard focus.
   useEffect(() => {
@@ -243,12 +257,15 @@ export default function BigQueryJobsPanel({
   const cadenceDays = bigquery.cadence_days || 7;
 
   const handleRunNowClick = async (job: string) => {
+    if (estimatingJob !== null || pendingEst !== null || confirmingRun) return;
+    const reqId = ++estimateSeqRef.current;
     setErrorMessage('');
     setLiveMessage(`Running free dry-run estimate for ${job}…`);
     setEstimatingJob(job);
     lastTriggerJobRef.current = job;
     try {
       const est = await estimateBitcoinBQJob(job);
+      if (reqId !== estimateSeqRef.current) return;
       if (est.nothing_to_do) {
         if (settledThrough) {
           setNothingToDoDayByJob(prev => ({ ...prev, [job]: settledThrough }));
@@ -261,11 +278,14 @@ export default function BigQueryJobsPanel({
         `Estimate ready for ${job}: ${fmtBytesGiB(est.estimated_bytes)} (~$${est.estimated_usd.toFixed(4)}). Review and confirm to start.`,
       );
     } catch (err) {
+      if (reqId !== estimateSeqRef.current) return;
       const message = extractErrMessage(err);
       setErrorMessage(message);
       setLiveMessage(`Estimate failed for ${job}: ${message}`);
     } finally {
-      setEstimatingJob(null);
+      if (reqId === estimateSeqRef.current) {
+        setEstimatingJob(null);
+      }
     }
   };
 
@@ -371,7 +391,14 @@ export default function BigQueryJobsPanel({
             settledThrough &&
               ((syncedThru && syncedThru >= settledThrough) || nothingToDoDayByJob[jobId] === settledThrough),
           );
-          const disableRun = isRunning || isStopped || coinAgeDisabled || upToDate || estimatingJob === jobId;
+          const disableRun =
+            isRunning ||
+            isStopped ||
+            coinAgeDisabled ||
+            upToDate ||
+            estimatingJob !== null ||
+            pendingEst !== null ||
+            confirmingRun;
 
           return (
             <div key={jobId} className={`${cls.inset} flex flex-col justify-between gap-3`}>
@@ -496,7 +523,7 @@ export default function BigQueryJobsPanel({
         aria-labelledby="btc-bq-confirm-title"
         onCancel={e => {
           e.preventDefault();
-          setPendingEst(null);
+          cancelPendingEstimate();
         }}
         className="m-auto w-full max-w-md rounded-2xl border border-zinc-800 bg-[#111114] p-5 text-zinc-100 shadow-xl backdrop:bg-black/60"
       >
@@ -513,7 +540,7 @@ export default function BigQueryJobsPanel({
               </div>
               <button
                 type="button"
-                onClick={() => setPendingEst(null)}
+                onClick={cancelPendingEstimate}
                 aria-label="Cancel BigQuery run"
                 className={`${cls.button} ${cls.focus}`}
               >
@@ -572,7 +599,7 @@ export default function BigQueryJobsPanel({
               <button
                 ref={cancelBtnRef}
                 type="button"
-                onClick={() => setPendingEst(null)}
+                onClick={cancelPendingEstimate}
                 className={`${cls.button} ${cls.focus}`}
               >
                 Cancel

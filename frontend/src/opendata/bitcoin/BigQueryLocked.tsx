@@ -12,7 +12,8 @@ export default function BigQueryLocked({
   bigquery?: BtcMetaBigQuery | null;
   onEnableDisplay?: () => void;
 }) {
-  const canDisplay = Boolean(bigquery?.jobs || bigquery?.data_available);
+  const canDisplay = Boolean(bigquery?.data_available);
+  const scheduleEnabled = Boolean(bigquery?.jobs);
   const firstDay = bigquery?.costs?.first_day_usd ?? 1.49;
   const steadyMonth = bigquery?.costs?.steady_month_usd ?? 2.88;
 
@@ -40,7 +41,21 @@ export default function BigQueryLocked({
         ) : null}
       </div>
 
-      {!canDisplay && (
+      {!canDisplay && scheduleEnabled && (
+        <div className="mt-4 rounded-lg border border-zinc-800/80 bg-zinc-950/60 p-4 text-xs text-zinc-300">
+          <div className="flex items-center gap-1.5 font-medium text-amber-300">
+            <Database className="h-3.5 w-3.5" />
+            <span>Scheduled BigQuery sync is enabled — awaiting first settled UTC day</span>
+          </div>
+          <p className="mt-1.5 text-[11px] leading-relaxed text-zinc-400">
+            <code>bitcoin.bigquery.jobs: true</code> is active, but no on-chain rollup rows are stored in SQLite yet. A
+            UTC day settles after ~06:30 UTC (6 h block-timestamp slack); open the <strong>BigQuery jobs</strong> panel
+            above to inspect status or run a dry-run preview now.
+          </p>
+        </div>
+      )}
+
+      {!canDisplay && !scheduleEnabled && (
         <div className="mt-4 grid gap-3 rounded-lg border border-zinc-800/80 bg-zinc-950/60 p-4 text-xs text-zinc-400 md:grid-cols-2">
           <div className="space-y-1.5">
             <div className="flex items-center gap-1.5 font-medium text-zinc-200">

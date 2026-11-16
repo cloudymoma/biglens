@@ -4,6 +4,7 @@ import * as echarts from 'echarts';
 import type { BtcNodeCountry } from './types';
 import { CHART_TOOLTIP } from '../crypto/shared';
 import { escapeHtml, fmtPct } from '../common/format';
+import { isValidWorldGeoJSON } from './format';
 
 interface NodeMapProps {
   countries: BtcNodeCountry[];
@@ -33,20 +34,34 @@ const GEO_NAME_OVERRIDES: Record<string, string> = {
 };
 
 export default function NodeMap({ countries, clearnetTotal }: NodeMapProps) {
+  const safeCountries = useMemo(() => countries ?? [], [countries]);
   const [mapReady, setMapReady] = useState<boolean>(() => Boolean(echarts.getMap('world')));
+  const [mapError, setMapError] = useState<string>('');
 
   useEffect(() => {
     if (mapReady) return;
     let cancelled = false;
     fetch('/maps/world.geo.json')
-      .then(r => r.json())
+      .then(r => {
+        if (!r.ok) {
+          throw new Error(`HTTP ${r.status}`);
+        }
+        return r.json();
+      })
       .then(geoJson => {
         if (cancelled) return;
+        if (!isValidWorldGeoJSON(geoJson)) {
+          throw new Error('invalid GeoJSON FeatureCollection');
+        }
         echarts.registerMap('world', geoJson);
+        setMapError('');
         setMapReady(true);
       })
       .catch(() => {
-        if (!cancelled) setMapReady(false);
+        if (!cancelled) {
+          setMapReady(false);
+          setMapError('World map geometry unavailable — showing country breakdown table.');
+        }
       });
     return () => {
       cancelled = true;
@@ -55,18 +70,18 @@ export default function NodeMap({ countries, clearnetTotal }: NodeMapProps) {
 
   const mapSeriesData = useMemo(
     () =>
-      countries.map(c => ({
+      safeCountries.map(c => ({
         name: GEO_NAME_OVERRIDES[c.code] ?? c.name,
         value: c.count,
         code: c.code,
         sharePct: c.share_pct,
       })),
-    [countries],
+    [safeCountries],
   );
 
   const maxCount = useMemo(
-    () => Math.max(10, ...countries.map(c => c.count)),
-    [countries],
+    () => Math.max(10, ...safeCountries.map(c => c.count)),
+    [safeCountries],
   );
 
   return (
@@ -75,6 +90,7 @@ export default function NodeMap({ countries, clearnetTotal }: NodeMapProps) {
         {mapReady ? (
           <ReactECharts
             style={{ height: 280 }}
+            notMerge
             option={{
               tooltip: {
                 trigger: 'item',
@@ -118,8 +134,8 @@ export default function NodeMap({ countries, clearnetTotal }: NodeMapProps) {
             }}
           />
         ) : (
-          <div className="flex h-[280px] items-center justify-center rounded-lg border border-zinc-800/60 bg-zinc-900/40 text-xs text-zinc-500">
-            Loading world map geometry…
+          <div className="flex h-[280px] items-center justify-center rounded-lg border border-zinc-800/60 bg-zinc-900/40 px-4 text-center text-xs text-zinc-500">
+            {mapError || 'Loading world map geometry…'}
           </div>
         )}
       </div>
@@ -138,7 +154,7 @@ export default function NodeMap({ countries, clearnetTotal }: NodeMapProps) {
             </tr>
           </thead>
           <tbody>
-            {countries.slice(0, 12).map(c => (
+            {safeCountries.slice(0, 12).map(c => (
               <tr key={c.code} className="border-b border-zinc-800/30">
                 <td className="py-1.5 text-zinc-200">
                   <span className="mr-1.5 font-mono text-[10px] text-zinc-500">{c.code}</span>

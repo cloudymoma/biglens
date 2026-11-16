@@ -87,18 +87,24 @@ export const fetchBitcoinBaseline = async (): Promise<BtcBaselineStatus> => {
   return data;
 };
 
-export const dryRunBitcoinBaseline = async (): Promise<BtcBaselinePlan> => {
-  const { data } = await axios.post<BtcBaselinePlan>('/api/opendata/bitcoin/onchain/baseline', {
-    action: 'dry_run',
-  });
+export const dryRunBitcoinBaseline = async (post: BtcBQPostFn = defaultPost): Promise<BtcBaselinePlan> => {
+  const { data } = await post<BtcBaselinePlan>(
+    '/api/opendata/bitcoin/onchain/baseline',
+    { action: 'dry_run' },
+    { headers: { ...BTC_BQ_HEADERS } },
+  );
   return data;
 };
 
-export const confirmBitcoinBaseline = async (token: string): Promise<BtcBaselineStatus> => {
-  const { data } = await axios.post<BtcBaselineStatus>('/api/opendata/bitcoin/onchain/baseline', {
-    action: 'confirm',
-    token,
-  });
+export const confirmBitcoinBaseline = async (
+  token: string,
+  post: BtcBQPostFn = defaultPost,
+): Promise<BtcBaselineStatus> => {
+  const { data } = await post<BtcBaselineStatus>(
+    '/api/opendata/bitcoin/onchain/baseline',
+    { action: 'confirm', token },
+    { headers: { ...BTC_BQ_HEADERS } },
+  );
   return data;
 };
 

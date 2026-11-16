@@ -383,9 +383,13 @@ function RegulatoryMatrix({ assets, regimes }: { assets: StableReservesAsset[]; 
                       {r ? (
                         <div className="space-y-1">
                           <StatusText status={r.status} />
-                          <div className={`text-[11px] ${cx.muted}`}>
-                            {r.entity ? `${r.entity} · ` : ''}as of {r.as_of} · <ExtLink href={r.source_url}>source</ExtLink>
-                          </div>
+                          {(r.entity || r.as_of || r.source_url) && (
+                            <div className={`text-[11px] ${cx.muted}`}>
+                              {r.entity ? `${r.entity}${r.as_of || r.source_url ? ' · ' : ''}` : ''}
+                              {r.as_of ? `as of ${r.as_of}${r.source_url ? ' · ' : ''}` : ''}
+                              {r.source_url ? <ExtLink href={r.source_url}>source</ExtLink> : null}
+                            </div>
+                          )}
                           {r.note && <div className={`max-w-[360px] text-[11px] ${cx.muted}`}>{r.note}</div>}
                         </div>
                       ) : (
@@ -439,7 +443,7 @@ function KeyDates({ regimes }: { regimes: StableRegime[] }) {
 }
 
 export default function ReservesTab({ asset, active, refreshTick }: { asset: StableAsset; active: boolean; refreshTick: number }) {
-  const poll = usePolling(() => fetchStableReserves(asset), 60_000, `stable-reserves-${asset}-${refreshTick}`, active);
+  const poll = usePolling(() => fetchStableReserves(asset), 60_000, `stable-reserves-${asset}`, active, refreshTick);
   const data = poll.data;
   if (!data) {
     return poll.error ? <ErrorNote message={poll.error} /> : <ColdState>Loading reserves…</ColdState>;

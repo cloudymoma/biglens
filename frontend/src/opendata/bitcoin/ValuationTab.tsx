@@ -46,10 +46,12 @@ function ValuationCard({
 }
 
 export default function ValuationTab({
+  active = true,
   bqControl,
   bigquery,
   refreshTick,
 }: {
+  active?: boolean;
   bqControl: BitcoinBigQueryControl;
   bigquery: BtcMetaBigQuery | null;
   refreshTick: number;
@@ -57,7 +59,7 @@ export default function ValuationTab({
   const [range, setRange] = useState<BtcValuationRange>('4y');
 
   const fetcher = useCallback(() => fetchBitcoinValuation(range), [range]);
-  const poll = usePolling(fetcher, 300_000, `btc-valuation-${range}-${refreshTick}`);
+  const poll = usePolling(fetcher, 300_000, `btc-valuation-${range}`, active, refreshTick);
 
   const data = poll.data;
   const latest = data?.latest;
@@ -557,7 +559,7 @@ export default function ValuationTab({
           label="Fear & Greed / Cycle"
           value={
             latest?.fear_greed_value != null
-              ? `${latest.fear_greed_value} (${latest.fear_greed_class})`
+              ? `${latest.fear_greed_value}${latest.fear_greed_class ? ` (${latest.fear_greed_class})` : ''}`
               : '—'
           }
           sub={
@@ -743,7 +745,7 @@ export default function ValuationTab({
           }
           note={
             latest?.fear_greed_value != null
-              ? `Latest: ${latest.fear_greed_value} (${latest.fear_greed_class}) · Source: alternative.me`
+              ? `Latest: ${latest.fear_greed_value}${latest.fear_greed_class ? ` (${latest.fear_greed_class})` : ''} · Source: alternative.me`
               : 'Source: alternative.me (attribution required)'
           }
         >

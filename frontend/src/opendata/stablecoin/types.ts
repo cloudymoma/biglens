@@ -450,6 +450,7 @@ export interface StablePeg {
   range: string;
   warming_up: boolean;
   stale: boolean;
+  history_error?: boolean;
   assets: StablePegAsset[];
   relative: StableRelative;
   fx: StableFX | null;
@@ -564,6 +565,7 @@ export interface StableSupply {
   as_of?: string;
   range: string;
   warming_up: boolean;
+  history_error?: boolean;
   assets: StableSupplyAsset[];
 }
 
@@ -796,6 +798,7 @@ export interface StableScamChainCounters {
 
 export interface StableControls {
   as_of?: string;
+  stale?: boolean;
   provider_status: string;
   assets: { asset: string; symbol: string; deployments: StableControlDeployment[] }[];
   changes: StableControlChange[];

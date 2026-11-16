@@ -38,10 +38,15 @@ export const fmtPrice = (price: number | null | undefined, numeraire: string, de
   return sym ? `${sym}${price.toFixed(decimals)}` : `${price.toFixed(decimals)} ${numeraire}`;
 };
 
-// fmtNative: an amount in token units (183.55B USDT).
+// fmtNative: an amount in token units (183.55B USDT), or with a leading
+// currency symbol when unit is USD/EUR/$ /€ (-€5.00M, -$5.00M).
 export const fmtNative = (v: number | null | undefined, unit: string): string => {
   if (missing(v)) return DASH;
-  return `${v < 0 ? '-' : ''}${compact(Math.abs(v), 2)} ${unit}`;
+  const sign = v < 0 ? '-' : '';
+  const body = compact(Math.abs(v), 2);
+  const sym = SYMBOL[unit] ?? (unit === '$' || unit === '€' ? unit : '');
+  if (sym) return `${sign}${sym}${body}`;
+  return unit ? `${sign}${body} ${unit}` : `${sign}${body}`;
 };
 
 // fmtMoney: an amount in USD or EUR ($312.60B, €1.20B).
@@ -119,7 +124,7 @@ export const computeEurMarketStats = (
   return {
     sharePct: eurc?.circulating_usd != null && eurUsdTotal > 0 ? `${((eurc.circulating_usd / eurUsdTotal) * 100).toFixed(1)}%` : DASH,
     totalUsd: eurUsdTotal > 0 ? fmtMoney(eurUsdTotal, 'USD') : DASH,
-    nativeTotal: eurNativeTotal !== null ? `€${fmtNative(eurNativeTotal, '').trim()}` : DASH,
+    nativeTotal: eurNativeTotal !== null ? fmtMoney(eurNativeTotal, 'EUR') : DASH,
     nativeSub: allHaveNative ? `${eur.length} coins` : `${eurWithNative.length} of ${eur.length} coins have native supply`,
   };
 };
@@ -198,6 +203,9 @@ export const mapStableBQError = (status: number | undefined, serverMessage?: str
     }
     if (lower.includes('over_budget')) {
       return 'Refused: the estimated scan exceeds the remaining monthly BigQuery budget.';
+    }
+    if (lower.includes('disabled')) {
+      return msg || 'This BigQuery job is disabled in conf.yaml.';
     }
     if (lower.includes('nothing to do')) {
       return 'Already up to date through yesterday UTC.';

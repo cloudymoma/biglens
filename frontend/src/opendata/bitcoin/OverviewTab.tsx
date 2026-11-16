@@ -38,12 +38,15 @@ import HelpTip from '../crypto/HelpTip';
 import { downloadCsv, fmtPct, fmtUSD } from '../common/format';
 
 interface Props {
+  active?: boolean;
   bqControl: BitcoinBigQueryControl;
   bigquery: BtcMetaBigQuery | null;
   refreshTick: number;
 }
 
 const fmtInt = (n: number): string => Math.round(n).toLocaleString();
+const logSafe = (v: number | null | undefined): number | null =>
+  v != null && Number.isFinite(v) && v > 0 ? v : null;
 
 function stateBadgeClass(state: string): string {
   switch (state) {
@@ -97,22 +100,23 @@ function formatVerificationValue(v: number | null, unit: string): string {
   }
 }
 
-export default function OverviewTab({ bqControl, bigquery, refreshTick }: Props) {
+export default function OverviewTab({ active = true, bqControl, bigquery, refreshTick }: Props) {
   const { data, loading, error } = usePolling<BtcOverviewData>(
     fetchBitcoinOverview,
     0,
-    `btc-overview-${refreshTick}`,
-    true,
+    'btc-overview',
+    active,
+    refreshTick,
   );
 
   const priceOption = useMemo(() => {
     const pts = data?.price_chart ?? [];
     if (pts.length === 0) return null;
     const dates = pts.map((p) => p.date);
-    const closes = pts.map((p) => p.close_usd);
-    const sma200 = pts.map((p) => p.sma200 ?? null);
-    const wma200 = pts.map((p) => p.wma200 ?? null);
-    const realized = pts.map((p) => p.realized_price_usd ?? null);
+    const closes = pts.map((p) => logSafe(p.close_usd));
+    const sma200 = pts.map((p) => logSafe(p.sma200));
+    const wma200 = pts.map((p) => logSafe(p.wma200));
+    const realized = pts.map((p) => logSafe(p.realized_price_usd));
     const hasRealized = bqControl.show && realized.some((v) => v != null && v > 0);
 
     const series: Record<string, unknown>[] = [
@@ -404,12 +408,19 @@ export default function OverviewTab({ bqControl, bigquery, refreshTick }: Props)
               <div className="flex items-center justify-between text-zinc-200">
                 <span className="font-semibold">Pools ({conc.pool_period || '1w'})</span>
                 <span className="font-mono">
-                  Nakamoto {conc.pool_nakamoto.value || '—'} · HHI {Math.round(conc.pool_hhi.value) || '—'}
+                  Nakamoto {conc.pool_nakamoto.denominator > 0 ? conc.pool_nakamoto.value : '—'} · HHI{' '}
+                  {conc.pool_hhi.denominator > 0 ? Math.round(conc.pool_hhi.value) : '—'}
                 </span>
               </div>
               <div className="text-[10px] text-zinc-500">
-                n={fmtInt(conc.pool_nakamoto.denominator)} {conc.pool_nakamoto.unit || 'blocks'} ·{' '}
-                {conc.pool_nakamoto.coverage_pct.toFixed(1)}% attributed (Unknown excl.)
+                {conc.pool_nakamoto.denominator > 0 ? (
+                  <>
+                    n={fmtInt(conc.pool_nakamoto.denominator)} {conc.pool_nakamoto.unit || 'blocks'} ·{' '}
+                    {conc.pool_nakamoto.coverage_pct.toFixed(1)}% attributed (Unknown excl.)
+                  </>
+                ) : (
+                  'Pool attribution unavailable'
+                )}
               </div>
             </div>
 
@@ -417,8 +428,12 @@ export default function OverviewTab({ bqControl, bigquery, refreshTick }: Props)
               <div className="flex items-center justify-between text-zinc-200">
                 <span className="font-semibold">Clearnet Nodes</span>
                 <span className="font-mono">
-                  {conc.node_country_nakamoto
-                    ? `Country Nak. ${conc.node_country_nakamoto.value} · ASN Nak. ${conc.node_asn_nakamoto?.value ?? '—'}`
+                  {conc.node_country_nakamoto && conc.node_country_nakamoto.denominator > 0
+                    ? `Country Nak. ${conc.node_country_nakamoto.value} · ASN Nak. ${
+                        conc.node_asn_nakamoto && conc.node_asn_nakamoto.denominator > 0
+                          ? conc.node_asn_nakamoto.value
+                          : '—'
+                      }`
                     : '—'}
                 </span>
               </div>
