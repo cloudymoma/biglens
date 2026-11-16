@@ -1,5 +1,5 @@
 {
-  "version": "2026-10-22.1",
+  "version": "2026-11-16.1",
   "assets": {
     "usdt": {
       "issuer": {
@@ -29,6 +29,16 @@
         ]
       },
       "attestations": [
+        {
+          "period_end": "2026-09-30",
+          "published": "2026-10-30",
+          "firm": "BDO Advisory Services S.r.l.",
+          "type": "attestation",
+          "reserves_native": "191451091374",
+          "liabilities_native": "183496460904",
+          "url": "https://assets.ctfassets.net/vyse88cgwfbl/7nQYtcoP9GxIUFSyro2dGK/8d0521470b9e99c8c0831019cabea4ee/ISAE_3000R_-_Opinion_Tether_International_Financial_Figure_30-09-2026.pdf",
+          "note": "ISAE 3000 (Revised) assurance report on the Financial Figures and Reserves Report of Tether International, S.A. de C.V. Reserves and total liabilities cover every fiat-denominated Tether token, not USDT alone."
+        },
         {
           "period_end": "2026-06-30",
           "published": "2026-07-31",
@@ -71,8 +81,48 @@
         }
       ],
       "cadence_days": 90,
-      "attestations_checked": "2026-10-20",
+      "attestations_checked": "2026-11-16",
       "reserve_mix": [
+        {
+          "as_of": "2026-09-30",
+          "buckets": [
+            {
+              "id": "tbills_le93d",
+              "share_pct": 64.16
+            },
+            {
+              "id": "gold",
+              "share_pct": 9.97
+            },
+            {
+              "id": "repo",
+              "share_pct": 8.72
+            },
+            {
+              "id": "secured_loans",
+              "share_pct": 7.4
+            },
+            {
+              "id": "other",
+              "share_pct": 5.35
+            },
+            {
+              "id": "btc",
+              "share_pct": 4.37
+            },
+            {
+              "id": "cash_deposits",
+              "share_pct": 0.01
+            },
+            {
+              "id": "other_tbills",
+              "share_pct": 0.01
+            }
+          ],
+          "source_url": "https://assets.ctfassets.net/vyse88cgwfbl/7nQYtcoP9GxIUFSyro2dGK/8d0521470b9e99c8c0831019cabea4ee/ISAE_3000R_-_Opinion_Tether_International_Financial_Figure_30-09-2026.pdf",
+          "attested": true,
+          "note": "From the attested 2026-09-30 reserves report (all fiat-denominated Tether tokens). U.S. Treasury bills are shown as ≤ 93 days, but Tether states only a weighted-average maturity under 90 days. Overnight and term reverse repo are repo; non-US Treasury bills are other_tbills; corporate bonds, public equities and other investments are other."
+        },
         {
           "as_of": "2026-06-30",
           "buckets": [
@@ -187,6 +237,15 @@
       },
       "attestations": [
         {
+          "period_end": "2026-09-30",
+          "published": "2026-10-26",
+          "firm": "Deloitte & Touche LLP",
+          "type": "attestation",
+          "reserves_native": "73956687701",
+          "liabilities_native": "73878861314",
+          "url": "https://6778953.fs1.hubspotusercontent-na1.net/hubfs/6778953/USDCAttestationReports/2026/2026%20USDC_Examination%20Report%20September%2026.pdf"
+        },
+        {
           "period_end": "2026-08-31",
           "published": "2026-09-29",
           "firm": "Deloitte & Touche LLP",
@@ -260,7 +319,7 @@
         }
       ],
       "cadence_days": 30,
-      "attestations_checked": "2026-10-20",
+      "attestations_checked": "2026-11-16",
       "reserve_mix": [
         {
           "as_of": "2026-10-15",
@@ -281,6 +340,26 @@
           "source_url": "https://www.circle.com/transparency",
           "attested": false,
           "note": "Circle's weekly transparency page (not attested), by asset type: overnight reverse Treasury repo, Treasuries under 3 months, and deposits at banks (systemically important and other)."
+        },
+        {
+          "as_of": "2026-09-30",
+          "buckets": [
+            {
+              "id": "gov_mmf",
+              "share_pct": 84.46
+            },
+            {
+              "id": "cash_deposits",
+              "share_pct": 13.16
+            },
+            {
+              "id": "tbills_le93d",
+              "share_pct": 2.38
+            }
+          ],
+          "source_url": "https://6778953.fs1.hubspotusercontent-na1.net/hubfs/6778953/USDCAttestationReports/2026/2026%20USDC_Examination%20Report%20September%2026.pdf",
+          "attested": true,
+          "note": "From the Deloitte-examined report as of 2026-09-30, with the Circle Reserve Fund (USDXX) as one government money market fund holding. Looking through the fund, the same reserves are about 49.6% Treasury repo, 36.7% Treasury bills and 13.8% cash."
         },
         {
           "as_of": "2026-08-31",
@@ -375,6 +454,15 @@
       },
       "attestations": [
         {
+          "period_end": "2026-09-30",
+          "published": "2026-10-26",
+          "firm": "Deloitte & Touche LLP",
+          "type": "attestation",
+          "reserves_native": "415299735",
+          "liabilities_native": "412549121",
+          "url": "https://6778953.fs1.hubspotusercontent-na1.net/hubfs/6778953/EURC%20Attestations/2026%20EURC_Examination%20Report%20September%2026.pdf"
+        },
+        {
           "period_end": "2026-08-31",
           "published": "2026-09-29",
           "firm": "Deloitte & Touche LLP",
@@ -448,7 +536,7 @@
         }
       ],
       "cadence_days": 30,
-      "attestations_checked": "2026-10-20",
+      "attestations_checked": "2026-11-16",
       "reserve_mix": [
         {
           "as_of": "2026-10-15",
@@ -461,6 +549,18 @@
           "source_url": "https://www.circle.com/transparency",
           "attested": false,
           "note": "Circle's weekly transparency page (not attested): deposits at systemically important institutions and other bank deposits."
+        },
+        {
+          "as_of": "2026-09-30",
+          "buckets": [
+            {
+              "id": "cash_deposits",
+              "share_pct": 100.0
+            }
+          ],
+          "source_url": "https://6778953.fs1.hubspotusercontent-na1.net/hubfs/6778953/EURC%20Attestations/2026%20EURC_Examination%20Report%20September%2026.pdf",
+          "attested": true,
+          "note": "From the Deloitte-examined report as of 2026-09-30: cash held at regulated financial institutions, net of a timing and settlement adjustment."
         },
         {
           "as_of": "2026-08-31",

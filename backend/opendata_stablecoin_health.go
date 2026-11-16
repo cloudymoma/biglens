@@ -72,10 +72,11 @@ type stableCall struct {
 }
 
 type stableProviderState struct {
-	calls    []stableCall
-	lastAt   time.Time
-	lastOK   time.Time
-	lastCode string
+	calls       []stableCall
+	firstCallAt time.Time
+	lastAt      time.Time
+	lastOK      time.Time
+	lastCode    string
 }
 
 type stableSamplerState struct {
@@ -116,6 +117,9 @@ func (h *stableHealth) recordFetchAt(provider string, at time.Time, took time.Du
 	if p == nil {
 		p = &stableProviderState{}
 		h.providerS[provider] = p
+	}
+	if p.firstCallAt.IsZero() || at.Before(p.firstCallAt) {
+		p.firstCallAt = at
 	}
 	cutoff := h.now().Add(-24 * time.Hour)
 	kept := p.calls[:0]
@@ -212,17 +216,27 @@ func (h *stableHealth) stale3x(key string) bool {
 	}
 	ref := p.lastOK
 	if ref.IsZero() {
-		if len(p.calls) == 0 {
+		ref = p.firstCallAt
+		if ref.IsZero() {
 			return false
-		}
-		ref = p.calls[0].at
-		for _, c := range p.calls {
-			if c.at.Before(ref) {
-				ref = c.at
-			}
 		}
 	}
 	return h.now().Sub(ref) > stableStallIntervals*interval
+}
+
+// noteProgress clears a sampler's stall flag as soon as a tick produces fresh
+// state, before post-tick signal callbacks read sampler health.
+func (h *stableHealth) noteProgress(name string, at time.Time) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	s := h.samplerS[name]
+	if s == nil {
+		return
+	}
+	s.stalled = false
+	if at.After(s.lastRun) {
+		s.lastRun = at
+	}
 }
 
 // recordRun records one sampler run that started at start.

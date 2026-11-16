@@ -499,10 +499,15 @@ func (c *stableControlsSampler) tick(ctx context.Context) bool {
 		slog.Warn("stablecoin controls: read state", "error", err)
 		return false
 	}
+	type fetchObs struct {
+		dur  time.Duration
+		code string
+	}
 	type result struct {
 		states []stableControlState
 		events []stableControlEvent
 		ok     bool
+		obs    fetchObs
 		// retry holds TRON fields still rate-limited after the inline
 		// retry; they are re-read once at the end of the sample.
 		retry []stableControlRetry
@@ -556,9 +561,7 @@ func (c *stableControlsSampler) tick(ctx context.Context) bool {
 						"old", ev.Old, "new", ev.New, "confirmed_by", ev.ConfirmedBy)
 				}
 			}
-			if c.onFetch != nil {
-				c.onFetch("rpc_controls", time.Since(t0), code)
-			}
+			res.obs = fetchObs{dur: time.Since(t0), code: code}
 			results[i] = res
 		}()
 	}
@@ -567,11 +570,17 @@ func (c *stableControlsSampler) tick(ctx context.Context) bool {
 	var states []stableControlState
 	var events []stableControlEvent
 	var retry []stableControlRetry
+	var obs []fetchObs
 	for _, r := range results {
 		ok = ok && r.ok
 		states = append(states, r.states...)
 		events = append(events, r.events...)
 		retry = append(retry, r.retry...)
+		// Defer reporting TRON pass-1 when all errors were rate-limited and
+		// queued for the end-of-sample retry, unless non-retried fields had code != "".
+		if len(r.retry) == 0 || r.obs.code != "" {
+			obs = append(obs, r.obs)
+		}
 	}
 	// End of the sample, after every other chain: one paced re-read of each
 	// field TronGrid still rate-limited (Appendix A).
@@ -582,7 +591,9 @@ func (c *stableControlsSampler) tick(ctx context.Context) bool {
 			for _, ep := range stableControlEndpoints(rt.d.Chain, c.rpcs) {
 				v, code := stableReadControlAt(ctx, rt.d, tok, rt.f, ep)
 				r = stableControlRead{Value: v, Endpoint: stableEndpointLabel(ep), Code: code}
-				break
+				if code == "" {
+					break
+				}
 			}
 		}
 		if r.Code != "" {
@@ -596,8 +607,18 @@ func (c *stableControlsSampler) tick(ctx context.Context) bool {
 			slog.Warn("stablecoin control change", "asset", rt.d.Asset, "chain", rt.d.Chain, "field", rt.f.Name,
 				"old", ev.Old, "new", ev.New, "confirmed_by", ev.ConfirmedBy)
 		}
-		if c.onFetch != nil {
-			c.onFetch("rpc_controls", time.Since(t0), r.Code)
+		obs = append(obs, fetchObs{dur: time.Since(t0), code: r.Code})
+	}
+	if c.onFetch != nil {
+		for _, o := range obs {
+			if o.code == "" {
+				c.onFetch("rpc_controls", o.dur, "")
+			}
+		}
+		for _, o := range obs {
+			if o.code != "" {
+				c.onFetch("rpc_controls", o.dur, o.code)
+			}
 		}
 	}
 	if err := c.store.saveStableControls(ctx, states, events); err != nil {
@@ -610,43 +631,59 @@ func (c *stableControlsSampler) tick(ctx context.Context) bool {
 	return ok
 }
 
-// otherEndpoint is the first endpoint of the chain whose host differs from
-// the one that answered ("" when there is none).
-func (c *stableControlsSampler) otherEndpoint(chain, answered string) string {
+// otherEndpoints lists all endpoints of the chain whose host differs from the
+// one that answered.
+func (c *stableControlsSampler) otherEndpoints(chain, answered string) []string {
+	var out []string
 	for _, ep := range stableControlEndpoints(chain, c.rpcs) {
 		if stableEndpointLabel(ep) != answered {
-			return ep
+			out = append(out, ep)
 		}
 	}
-	return ""
+	return out
 }
 
-// secondRead reads one EVM field from another endpoint (nil when the chain
-// has only one).
+// secondRead reads one EVM field from another endpoint, failing over across
+// all alternate endpoints when one is down (nil when the chain has only one).
 func (c *stableControlsSampler) secondRead(ctx context.Context, d stableControlDeployment, f stableControlField, answered string) *stableControlRead {
-	ep := c.otherEndpoint(d.Chain, answered)
+	eps := c.otherEndpoints(d.Chain, answered)
 	tok, ok := d.token()
-	if ep == "" || !ok {
+	if len(eps) == 0 || !ok {
 		return nil
 	}
-	v, code := stableReadControlAt(ctx, d, tok, f, ep)
-	return &stableControlRead{Value: v, Endpoint: stableEndpointLabel(ep), Code: code}
+	var last *stableControlRead
+	for _, ep := range eps {
+		v, code := stableReadControlAt(ctx, d, tok, f, ep)
+		res := &stableControlRead{Value: v, Endpoint: stableEndpointLabel(ep), Code: code}
+		if code == "" {
+			return res
+		}
+		last = res
+	}
+	return last
 }
 
-// secondSPL reads a mint's authorities from another endpoint (nil when there
-// is none).
+// secondSPL reads a mint's authorities from another endpoint, failing over
+// across all alternate endpoints when one is down.
 func (c *stableControlsSampler) secondSPL(ctx context.Context, d stableControlDeployment, answered string) map[string]stableControlRead {
-	ep := c.otherEndpoint(d.Chain, answered)
+	eps := c.otherEndpoints(d.Chain, answered)
 	tok, ok := d.token()
-	if ep == "" || !ok {
+	if len(eps) == 0 || !ok {
 		return map[string]stableControlRead{}
 	}
-	vals, code := stableReadSPLAt(ctx, ep, tok.Contract)
-	out := map[string]stableControlRead{}
-	for _, f := range stableControlFields[stableKindSPL] {
-		out[f.Name] = stableControlRead{Value: vals[f.Name], Endpoint: stableEndpointLabel(ep), Code: code}
+	var last map[string]stableControlRead
+	for _, ep := range eps {
+		vals, code := stableReadSPLAt(ctx, ep, tok.Contract)
+		out := map[string]stableControlRead{}
+		for _, f := range stableControlFields[stableKindSPL] {
+			out[f.Name] = stableControlRead{Value: vals[f.Name], Endpoint: stableEndpointLabel(ep), Code: code}
+		}
+		if code == "" {
+			return out
+		}
+		last = out
 	}
-	return out
+	return last
 }
 
 func runStableControlsOnce(ctx context.Context, c *stableControlsSampler, h *stableHealth) {

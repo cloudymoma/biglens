@@ -119,7 +119,13 @@ func (s *stablecoinService) controlEvents(ctx context.Context, want map[string]b
 
 func (s *stablecoinService) bqSupplyEvents(ctx context.Context, want map[string]bool, now time.Time) []StableEvent {
 	fromDay := now.UTC().Add(-stableEventsLookback).Format(time.DateOnly)
-	evs, err := s.store.stableSupplyEvents(ctx, "all", fromDay, 100)
+	assetFilter := "all"
+	if len(want) == 1 {
+		for k := range want {
+			assetFilter = k
+		}
+	}
+	evs, err := s.store.stableWhaleSupplyEvents(ctx, assetFilter, fromDay, 100)
 	if err != nil {
 		slog.Warn("stablecoin events: bigquery supply events", "error", err)
 		return nil

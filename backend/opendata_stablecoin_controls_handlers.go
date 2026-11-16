@@ -24,7 +24,8 @@ const (
 )
 
 type StableControlsResponse struct {
-	AsOf           string                `json:"as_of,omitempty"` // the newest control read
+	AsOf           string                `json:"as_of,omitempty"` // the newest confirmed control read (LastSeen)
+	Stale          bool                  `json:"stale"`           // true when rpc_controls is enabled and any monitored field is stale or unverified
 	ProviderStatus string                `json:"provider_status"` // rpc_controls, as in /meta
 	Assets         []StableControlsAsset `json:"assets"`
 	Changes        []StableControlChange `json:"changes"` // newest first, at most 100
@@ -93,7 +94,7 @@ type StableControlChange struct {
 	Critical    bool   `json:"critical"` // paused or deprecated turned true (S8 critical)
 }
 
-func (s *stablecoinService) buildControls(ctx context.Context, asset string, assets []string) StableControlsResponse {
+func (s *stablecoinService) buildControls(ctx context.Context, asset string, assets []string) (StableControlsResponse, error) {
 	now := s.now().UTC()
 	out := StableControlsResponse{ProviderStatus: "pending", Assets: []StableControlsAsset{}, Changes: []StableControlChange{},
 		Freezes: []StableFreezeStats{}, Scam: StableScamCounters{WindowDays: stableScamWindowDays, Note: stableScamNote}}
@@ -104,12 +105,13 @@ func (s *stablecoinService) buildControls(ctx context.Context, asset string, ass
 		out.ProviderStatus = s.health.provider("rpc_controls").Status
 	}
 	if s.store == nil {
-		return out
+		out.Stale = out.ProviderStatus != "disabled"
+		return out, nil
 	}
 	states, err := s.store.stableControlStates(ctx)
 	if err != nil {
 		slog.Warn("stablecoin controls read", "error", err)
-		states = map[string]stableControlState{}
+		return StableControlsResponse{}, err
 	}
 	filter := asset
 	if filter == "all" {
@@ -118,8 +120,10 @@ func (s *stablecoinService) buildControls(ctx context.Context, asset string, ass
 	events, err := s.store.stableControlEvents(ctx, filter, 10_000)
 	if err != nil {
 		slog.Warn("stablecoin control events read", "error", err)
+		return StableControlsResponse{}, err
 	}
 	var asOf time.Time
+	anyFieldStale := false
 	for _, id := range assets {
 		def, _ := stableAssetByID(id)
 		va := StableControlsAsset{Asset: id, Symbol: def.Symbol, Deployments: []StableControlDeploymentView{}}
@@ -138,12 +142,16 @@ func (s *stablecoinService) buildControls(ctx context.Context, asset string, ass
 			complete := true
 			for _, f := range stableControlFields[d.Kind] {
 				st := states[d.Asset+"|"+d.Chain+"|"+f.Name]
+				fieldStale := st.LastSeen.IsZero() || now.Sub(st.LastSeen) > stableControlStaleAfter || (st.LastCode != "" && st.LastCode != "rpc_disagreement")
+				if fieldStale {
+					anyFieldStale = true
+				}
 				fv := StableControlFieldView{Field: f.Name, Value: st.Value, Baseline: st.Baseline, FirstSeen: stableFmt(st.FirstSeen),
 					ConfirmedAt: stableFmt(st.ConfirmedAt), ConfirmedBy: st.ConfirmedBy, LastSeen: stableFmt(st.LastSeen),
 					LastReadAt: stableFmt(st.LastReadAt), ReadError: st.LastCode, Endpoint: st.LastEndpoint,
-					Stale: st.LastReadAt.IsZero() || now.Sub(st.LastReadAt) > stableControlStaleAfter}
-				if st.LastReadAt.After(asOf) {
-					asOf = st.LastReadAt
+					Stale: fieldStale}
+				if st.LastSeen.After(asOf) {
+					asOf = st.LastSeen
 				}
 				if st.Value != nil {
 					v := *st.Value
@@ -193,6 +201,7 @@ func (s *stablecoinService) buildControls(ctx context.Context, asset string, ass
 		out.Assets = append(out.Assets, va)
 	}
 	out.AsOf = stableFmt(asOf)
+	out.Stale = out.ProviderStatus != "disabled" && (asOf.IsZero() || anyFieldStale)
 	for i, ev := range events {
 		if i >= stableControlChangesMax {
 			break
@@ -218,7 +227,7 @@ func (s *stablecoinService) buildControls(ctx context.Context, asset string, ass
 	} else {
 		out.Scam = sc
 	}
-	return out
+	return out, nil
 }
 
 func (h *APIHandler) StablecoinControls(w http.ResponseWriter, r *http.Request) {
@@ -240,12 +249,16 @@ func (h *APIHandler) StablecoinControls(w http.ResponseWriter, r *http.Request) 
 		}
 		assets = []string{asset}
 	}
-	v, _ := h.cachedFetch("stablecoin:controls:"+asset, stableControlsTTL, func() (any, error) {
+	v, err := h.cachedFetch("stablecoin:controls:"+asset, stableControlsTTL, func() (any, error) {
 		// Shared by singleflight and cached: a cancelled first request must
 		// not cancel everyone's read.
 		ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 10*time.Second)
 		defer cancel()
-		return h.stable.buildControls(ctx, asset, assets), nil
+		return h.stable.buildControls(ctx, asset, assets)
 	})
+	if err != nil {
+		writeError(w, "controls store unavailable", http.StatusServiceUnavailable)
+		return
+	}
 	writeJSON(w, v)
 }

@@ -2,7 +2,9 @@ package main
 
 import (
 	"context"
+	"fmt"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
@@ -164,4 +166,69 @@ func TestStableVerifyControls(t *testing.T) {
 	if code == 0 || !strings.Contains(out, "owner: zero_address") {
 		t.Errorf("zero owner: exit %d:\n%s", code, out)
 	}
+}
+
+func TestStablecoinControlsDeadRPCStalenessDBErrorAndSecondReadFailover(t *testing.T) {
+	stub, baseRPCs := newStableControlsStub(t)
+	// Add a failing middle ETH endpoint so eth has [eth-a (up), eth-dead (502), eth-b (up)].
+	deadSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusBadGateway)
+	}))
+	defer deadSrv.Close()
+	rpcs := func(network string) []string {
+		eps := baseRPCs(network)
+		if network == "eth" && len(eps) == 2 {
+			return []string{eps[0], deadSrv.URL, eps[1]}
+		}
+		return eps
+	}
+
+	clock := time.Date(2026, 11, 16, 12, 0, 0, 0, time.UTC)
+	h := newStableTestHandler(t, StablecoinConfig{}, stableEndpoints{}, nil, &clock)
+	h.stable.controls = newStableControlsSampler(h.stable.settings, h.stable.store, rpcs, func() time.Time { return clock })
+	ctx := context.Background()
+
+	// 1. Even with eth-dead returning 502 in the middle, secondRead fails over to eth-b and confirms via two_rpcs.
+	runStableControlsOnce(ctx, h.stable.controls, h.stable.health)
+	h.cache = NewCache(time.Minute)
+	resp1 := decodeStable[StableControlsResponse](t, stableGet(t, h.StablecoinControls, "/api/opendata/stablecoin/controls?asset=usdc"))
+	eth1 := controlsDeployment(t, resp1, "usdc", "eth")
+	owner1 := controlsField(t, eth1, "owner")
+	if owner1.ConfirmedBy != "two_rpcs" || owner1.Stale {
+		t.Fatalf("expected two_rpcs confirmation across failover endpoint, got %+v", owner1)
+	}
+	goodSeen := owner1.LastSeen
+
+	// 2. Kill both live ETH endpoints: LastReadAt advances on failed tick, but LastSeen stays at goodSeen and field/response become Stale immediately.
+	stub.setFail("eth-a", http.StatusBadGateway)
+	stub.setFail("eth-b", http.StatusBadGateway)
+	clock = clock.Add(stableControlsTick)
+	runStableControlsOnce(ctx, h.stable.controls, h.stable.health)
+	if st := h.stable.health.provider("rpc_controls"); st.Status != "error" {
+		t.Fatalf("rpc_controls provider status = %+v, want error (must not be masked by Solana ok)", st)
+	}
+	h.cache = NewCache(time.Minute)
+	resp2 := decodeStable[StableControlsResponse](t, stableGet(t, h.StablecoinControls, "/api/opendata/stablecoin/controls?asset=usdc"))
+	owner2 := controlsField(t, controlsDeployment(t, resp2, "usdc", "eth"), "owner")
+	if !owner2.Stale || !resp2.Stale || owner2.LastSeen != goodSeen || owner2.ReadError == "" {
+		t.Fatalf("expected dead-RPC field & response stale with preserved LastSeen=%s, got field=%+v resp.Stale=%v", goodSeen, owner2, resp2.Stale)
+	}
+
+	// 3. Transient SQLite failure must return 503 and NOT cache wiped state.
+	h.cache = NewCache(time.Minute)
+	if _, err := h.stable.store.db.ExecContext(ctx, `ALTER TABLE stable_control_state RENAME TO stable_control_state_tmp`); err != nil {
+		t.Fatal(err)
+	}
+	recErr := stableGet(t, h.StablecoinControls, "/api/opendata/stablecoin/controls?asset=usdc")
+	if recErr.Code != http.StatusServiceUnavailable {
+		t.Fatalf("SQLite error status = %d, want 503", recErr.Code)
+	}
+	if _, err := h.stable.store.db.ExecContext(ctx, `ALTER TABLE stable_control_state_tmp RENAME TO stable_control_state`); err != nil {
+		t.Fatal(err)
+	}
+	recRecov := stableGet(t, h.StablecoinControls, "/api/opendata/stablecoin/controls?asset=usdc")
+	if recRecov.Code != http.StatusOK {
+		t.Fatalf("post-recovery status = %d, want 200 (503 must not have been cached)", recRecov.Code)
+	}
+	_ = fmt.Sprint()
 }

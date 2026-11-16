@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"log/slog"
+	"math"
 	"net/http"
 	"sort"
 	"time"
@@ -112,11 +113,11 @@ func stableWatchlist(snap *llamaStableSnapshot, asOf time.Time, stale bool, fx *
 			if total > 0 {
 				r.SharePct = stableF(*a.CirculatingUSD / total * 100)
 			}
-			if a.PriceUSD != nil {
+			if a.PriceUSD != nil && !math.IsNaN(*a.PriceUSD) && !math.IsInf(*a.PriceUSD, 0) {
 				switch {
 				case numeraire == "USD":
 					r.DevBps = stableF((*a.PriceUSD - 1) * 1e4)
-				case fx != nil && *fx > 0:
+				case fx != nil && *fx > 0 && !math.IsNaN(*fx) && !math.IsInf(*fx, 0):
 					r.DevBps = stableF((*a.PriceUSD / *fx - 1) * 1e4)
 				}
 			}

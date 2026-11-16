@@ -394,10 +394,26 @@ func stableFmt(t time.Time) string {
 func stableF(v float64) *float64 { return &v }
 
 func stablePct(cur, prev *float64) *float64 {
-	if cur == nil || prev == nil || !(*prev > 0) {
+	if cur == nil || prev == nil || !(*prev > 0) || math.IsNaN(*cur) || math.IsInf(*cur, 0) || math.IsInf(*prev, 0) {
 		return nil
 	}
-	return stableF((*cur - *prev) / *prev * 100)
+	v := (*cur - *prev) / *prev * 100
+	if math.IsNaN(v) || math.IsInf(v, 0) {
+		return nil
+	}
+	return &v
+}
+
+func addStableOptFloat(a, b *float64) *float64 {
+	if b == nil || math.IsNaN(*b) || math.IsInf(*b, 0) {
+		return a
+	}
+	if a == nil {
+		v := *b
+		return &v
+	}
+	v := *a + *b
+	return &v
 }
 
 // stableToleranceNative is the S12 on-chain tolerance: max(0.1%, 1M units).
@@ -475,8 +491,10 @@ func buildStableSupplyAsset(def stableAssetDef, in stableSupplyInputs) StableSup
 				var sum float64
 				for _, c := range coin.Chains {
 					r := row(stableChainKey("circle", c.Chain), c.Chain)
-					r.IssuerCirculatingNative = stableF(c.AmountNative)
-					r.IssuerAsOf = stableFmt(c.UpdatedAt)
+					r.IssuerCirculatingNative = addStableOptFloat(r.IssuerCirculatingNative, stableF(c.AmountNative))
+					if s := stableFmt(c.UpdatedAt); s > r.IssuerAsOf {
+						r.IssuerAsOf = s
+					}
 					sum += c.AmountNative
 				}
 				total := coin.TotalNative
@@ -508,12 +526,35 @@ func buildStableSupplyAsset(def stableAssetDef, in stableSupplyInputs) StableSup
 			a.Totals.AggregatorCirculatingNative = la.CirculatingNative
 			a.Totals.AggregatorCirculatingUSD = la.CirculatingUSD
 			a.Totals.AggregatorAsOf = stableFmt(in.Llama.AsOf)
+			type llamaCanonAgg struct {
+				label     string
+				cur       *float64
+				prevDay   *float64
+				prevWeek  *float64
+				prevMonth *float64
+			}
+			byCanon := map[string]*llamaCanonAgg{}
+			var canonOrder []string
 			for _, c := range la.Chains {
-				r := row(stableChainKey("defillama", c.Chain), c.Chain)
-				r.AggregatorCirculatingNative = c.CurrentNative
-				r.Change1dPct = stablePct(c.CurrentNative, c.PrevDayNative)
-				r.Change7dPct = stablePct(c.CurrentNative, c.PrevWeekNative)
-				r.Change30dPct = stablePct(c.CurrentNative, c.PrevMonthNative)
+				key := stableChainKey("defillama", c.Chain)
+				ca, seen := byCanon[key]
+				if !seen {
+					ca = &llamaCanonAgg{label: c.Chain}
+					byCanon[key] = ca
+					canonOrder = append(canonOrder, key)
+				}
+				ca.cur = addStableOptFloat(ca.cur, c.CurrentNative)
+				ca.prevDay = addStableOptFloat(ca.prevDay, c.PrevDayNative)
+				ca.prevWeek = addStableOptFloat(ca.prevWeek, c.PrevWeekNative)
+				ca.prevMonth = addStableOptFloat(ca.prevMonth, c.PrevMonthNative)
+			}
+			for _, key := range canonOrder {
+				ca := byCanon[key]
+				r := row(key, ca.label)
+				r.AggregatorCirculatingNative = ca.cur
+				r.Change1dPct = stablePct(ca.cur, ca.prevDay)
+				r.Change7dPct = stablePct(ca.cur, ca.prevWeek)
+				r.Change30dPct = stablePct(ca.cur, ca.prevMonth)
 				if r.Change1dPct != nil || r.Change7dPct != nil || r.Change30dPct != nil {
 					r.ChangeSource = "aggregator"
 				}
@@ -586,7 +627,15 @@ func buildStableSupplyAsset(def stableAssetDef, in stableSupplyInputs) StableSup
 			}
 			return st
 		}
-		return stableSourceStatus("circle", in.Circle)
+		st := stableSourceStatus("circle", in.Circle)
+		if in.Circle.Has {
+			if coin, ok := in.Circle.Value.Coins[def.Symbol]; !ok {
+				st.Status, st.Error = "error", "missing_coin"
+			} else if coin.Stale {
+				st.Status, st.Error, st.AsOf = "stale", "missing_coin", stableFmt(coin.FetchedAt)
+			}
+		}
+		return st
 	}(), stableSourceStatus("defillama", in.Llama), stableOnchainSourceStatus(def, in))
 	a.DataHealth = stableAssetDataHealth(def, in)
 	return a
@@ -1005,7 +1054,21 @@ func (s *stableSupplySampler) collect(ctx context.Context, now time.Time) (stabl
 		}
 		t0 := time.Now()
 		v, code := fetchCircleStablecoins(ctx, s.ep, now)
-		s.observe("circle", t0, code)
+		obsCode := code
+		if code == "" && len(v.Missing) > 0 {
+			obsCode = "bad_response"
+			s.circle.mu.Lock()
+			if s.circle.ok {
+				for _, sym := range v.Missing {
+					if prev, ok := s.circle.val.Coins[sym]; ok {
+						prev.Stale = true
+						v.Coins[sym] = prev
+					}
+				}
+			}
+			s.circle.mu.Unlock()
+		}
+		s.observe("circle", t0, obsCode)
 		in.Circle = s.circle.resolve(v, code, now)
 		return nil
 	})
@@ -1088,7 +1151,7 @@ func (s *stableSupplySampler) collect(ctx context.Context, now time.Time) (stabl
 		in.Onchain[k] = v
 	}
 	in.OnchainCode = s.onchainCode
-	ok := (!s.enabled("defillama") || in.Llama.Code == "") && (!s.enabled("circle") || in.Circle.Code == "") &&
+	ok := (!s.enabled("defillama") || in.Llama.Code == "") && (!s.enabled("circle") || (in.Circle.Code == "" && len(in.Circle.Value.Missing) == 0)) &&
 		(!tetherDue || tetherRes.Code == "") && (!rpcDue || s.onchainCode == "")
 	return in, rpcDue, ok
 }
@@ -1099,6 +1162,10 @@ func (s *stableSupplySampler) persist(ctx context.Context, in stableSupplyInputs
 	if s.store == nil {
 		return
 	}
+	saveCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+	defer cancel()
+
+	var tetherSnaps []stableTetherSnapshot
 	var rows []stableSupplySnapshot
 	var daily []stableSupplyDaily
 	var chainDaily []stableChainDaily
@@ -1106,7 +1173,7 @@ func (s *stableSupplySampler) persist(ctx context.Context, in stableSupplyInputs
 		if len(batch) == 0 || at.IsZero() {
 			return
 		}
-		has, err := s.store.hasStableSnapshotInHour(ctx, asset, source, at)
+		has, err := s.store.hasStableSnapshotInHour(saveCtx, asset, source, at)
 		if err != nil {
 			slog.Warn("stablecoin supply persist", "asset", asset, "source", source, "error", err)
 			return
@@ -1134,14 +1201,27 @@ func (s *stableSupplySampler) persist(ctx context.Context, in stableSupplyInputs
 		// Issuer.
 		switch {
 		case def.Issuer == "circle" && in.Circle.Has:
-			if coin, ok := in.Circle.Value.Coins[def.Symbol]; ok {
+			if coin, ok := in.Circle.Value.Coins[def.Symbol]; ok && !coin.Stale {
 				fetched := in.Circle.Value.FetchedAt
 				var batch []stableSupplySnapshot
 				var sum float64
+				byKey := map[string]*float64{}
+				byUpdated := map[string]time.Time{}
+				var keys []string
 				for _, c := range coin.Chains {
-					batch = append(batch, stableSupplySnapshot{TS: c.UpdatedAt.Truncate(time.Second), Asset: def.ID,
-						Chain: stableChainKey("circle", c.Chain), Source: "issuer", CirculatingNative: stableF(c.AmountNative), FetchedAt: fetched})
+					key := stableChainKey("circle", c.Chain)
+					if _, seen := byKey[key]; !seen {
+						keys = append(keys, key)
+					}
+					byKey[key] = addStableOptFloat(byKey[key], stableF(c.AmountNative))
+					if c.UpdatedAt.After(byUpdated[key]) {
+						byUpdated[key] = c.UpdatedAt
+					}
 					sum += c.AmountNative
+				}
+				for _, key := range keys {
+					batch = append(batch, stableSupplySnapshot{TS: byUpdated[key].Truncate(time.Second), Asset: def.ID,
+						Chain: key, Source: "issuer", CirculatingNative: byKey[key], FetchedAt: fetched})
 				}
 				total := coin.TotalNative
 				if total == nil {
@@ -1154,11 +1234,9 @@ func (s *stableSupplySampler) persist(ctx context.Context, in stableSupplyInputs
 		case def.Issuer == "tether" && in.Tether.Has:
 			tz := in.Tether.Value
 			chainsJSON := tetherChainsJSON(tz)
-			if err := s.store.insertStableTetherSnapshot(ctx, stableTetherSnapshot{UpdateID: tz.UpdateID,
+			tetherSnaps = append(tetherSnaps, stableTetherSnapshot{UpdateID: tz.UpdateID,
 				TotalAssetsUSD: tz.TotalAssetsUSD, TotalLiabilitiesUSD: tz.TotalLiabilitiesUSD,
-				ShareholderEquityUSD: tz.ShareholderEquityUSD, ChainsJSON: chainsJSON, FetchedAt: tz.FetchedAt}); err != nil {
-				slog.Warn("stablecoin tether snapshot", "error", err)
-			}
+				ShareholderEquityUSD: tz.ShareholderEquityUSD, ChainsJSON: chainsJSON, FetchedAt: tz.FetchedAt})
 			var batch []stableSupplySnapshot
 			for _, c := range tz.Chains {
 				batch = append(batch, stableSupplySnapshot{TS: tz.UpdatedAt, Asset: def.ID, Chain: stableChainKey("tether", c.Name),
@@ -1189,27 +1267,28 @@ func (s *stableSupplySampler) persist(ctx context.Context, in stableSupplyInputs
 				at := in.Llama.Value.FetchedAt.Truncate(time.Second)
 				agg := []stableSupplySnapshot{{TS: at, Asset: def.ID, Chain: "all", Source: "aggregator",
 					CirculatingNative: la.CirculatingNative, FetchedAt: at}}
+				byKey := map[string]*float64{}
+				var keys []string
 				for _, c := range la.Chains {
 					key := stableChainKey("defillama", c.Chain)
 					if _, monitored := chains[key]; !monitored {
 						continue
 					}
+					if _, seen := byKey[key]; !seen {
+						keys = append(keys, key)
+					}
+					byKey[key] = addStableOptFloat(byKey[key], c.CurrentNative)
+				}
+				for _, key := range keys {
 					agg = append(agg, stableSupplySnapshot{TS: at, Asset: def.ID, Chain: key, Source: "aggregator",
-						CirculatingNative: c.CurrentNative, FetchedAt: at})
+						CirculatingNative: byKey[key], FetchedAt: at})
 				}
 				add(def.ID, "aggregator", at, agg)
 			}
 		}
 	}
-	if err := s.store.insertStableSupplySnapshots(ctx, rows); err != nil {
-		slog.Warn("stablecoin supply snapshots", "error", err)
-		return
-	}
-	if err := s.store.upsertStableSupplyDaily(ctx, daily); err != nil {
-		slog.Warn("stablecoin supply daily", "error", err)
-	}
-	if err := s.store.upsertStableChainDaily(ctx, chainDaily); err != nil {
-		slog.Warn("stablecoin chain daily", "error", err)
+	if err := s.store.saveStableSupplyTick(saveCtx, tetherSnaps, rows, daily, chainDaily); err != nil {
+		slog.Warn("stablecoin supply persist", "error", err)
 	}
 }
 
@@ -1304,11 +1383,16 @@ func (s *stableSupplySampler) syncHistory(ctx context.Context) (ran, ok bool) {
 	if !due || s.store == nil {
 		return false, false
 	}
+	type callObs struct {
+		took time.Duration
+		code string
+	}
+	var llamaObs []callObs
 	ok = true
 	for _, def := range stableCoreAssets {
 		t0 := time.Now()
 		rows, code := fetchLlamaChart(ctx, s.ep, def.LlamaID, def.LlamaPeg)
-		s.observe("defillama", t0, code)
+		llamaObs = append(llamaObs, callObs{took: time.Since(t0), code: code})
 		if code != "" {
 			ok = false
 			slog.Warn("stablecoin supply history", "asset", def.ID, "error", code)
@@ -1326,6 +1410,18 @@ func (s *stableSupplySampler) syncHistory(ctx context.Context) (ran, ok bool) {
 		if err := s.store.upsertStableSupplyDaily(ctx, daily); err != nil {
 			ok = false
 			slog.Warn("stablecoin supply history store", "asset", def.ID, "error", err)
+		}
+	}
+	if s.onFetch != nil {
+		for _, o := range llamaObs {
+			if o.code == "" {
+				s.onFetch("defillama", o.took, "")
+			}
+		}
+		for _, o := range llamaObs {
+			if o.code != "" {
+				s.onFetch("defillama", o.took, o.code)
+			}
 		}
 	}
 	s.mu.Lock()
@@ -1385,18 +1481,35 @@ func (s *stableSupplySampler) syncRates(ctx context.Context) (ran, ok bool) {
 		}
 	}
 	if s.enabled("ecb") {
+		type callObs struct {
+			took time.Duration
+			code string
+		}
+		var ecbObs []callObs
 		for _, f := range []struct {
 			series string
 			fetch  func(context.Context, stableEndpoints, int) ([]stableRateObs, string)
 		}{{stableSeriesECBEURUSD, fetchECBEURUSD}, {stableSeriesECBESTRPct, fetchECBESTR}} {
 			t0 := time.Now()
 			obs, code := f.fetch(ctx, s.ep, 10)
-			s.observe("ecb", t0, code)
+			ecbObs = append(ecbObs, callObs{took: time.Since(t0), code: code})
 			if code != "" {
 				ok = false
 				continue
 			}
 			addObs(f.series, obs)
+		}
+		if s.onFetch != nil {
+			for _, o := range ecbObs {
+				if o.code == "" {
+					s.onFetch("ecb", o.took, "")
+				}
+			}
+			for _, o := range ecbObs {
+				if o.code != "" {
+					s.onFetch("ecb", o.took, o.code)
+				}
+			}
 		}
 	}
 	if s.enabled("us_treasury") {

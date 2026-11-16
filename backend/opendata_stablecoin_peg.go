@@ -4,6 +4,7 @@ import (
 	"context"
 	"log/slog"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -37,12 +38,13 @@ type stablePegSampler struct {
 	ohlcLimit int
 	ohlcFrom  time.Time
 
-	mu         sync.Mutex
-	poolOK     bool // the pool identity check passed once
-	lastResult *stablePegResult
-	persistErr error
-	depegDue   time.Time
-	ecbLoaded  bool // the ECB EUR/USD history was loaded in this process
+	mu           sync.Mutex
+	poolOK       bool // the pool identity check passed once
+	lastResult   *stablePegResult
+	persistErr   error
+	depegDue     time.Time
+	ecbLoaded    bool // the ECB EUR/USD history was loaded in this process
+	depegRunning atomic.Bool
 }
 
 func newStablePegSampler(settings stableSettings, store *riskStore, ep stableEndpoints, rpcs func(string) []string, now func() time.Time) *stablePegSampler {
@@ -246,7 +248,8 @@ func runStablePegOnce(ctx context.Context, p *stablePegSampler, h *stableHealth)
 }
 
 // runStablePegSampler runs the peg sampler at boot and every 5 minutes until
-// ctx ends; a panic in one iteration is logged and the loop continues.
+// ctx ends; depeg history runs asynchronously so multi-page cold-start OHLC
+// backfills never block or stall the 5-minute peg loop.
 func runStablePegSampler(ctx context.Context, p *stablePegSampler, h *stableHealth) {
 	t := time.NewTicker(stablePegTick)
 	defer t.Stop()
@@ -257,7 +260,27 @@ func runStablePegSampler(ctx context.Context, p *stablePegSampler, h *stableHeal
 					slog.Error("stablecoin peg sampler panic", "panic", r)
 				}
 			}()
-			runStablePegOnce(ctx, p, h)
+			if p.onFetch == nil && h != nil {
+				p.onFetch = h.recordFetch
+			}
+			start := p.now().UTC()
+			ok := p.tick(ctx)
+			if h != nil {
+				h.recordRun("peg", stablePegTick, start, start.Add(stablePegTick), ok)
+			}
+			if p.depegRunning.CompareAndSwap(false, true) {
+				go func(jobStart time.Time) {
+					defer p.depegRunning.Store(false)
+					defer func() {
+						if r := recover(); r != nil {
+							slog.Error("stablecoin depeg history panic", "panic", r)
+						}
+					}()
+					if ran, histOK := p.syncDepegHistory(ctx); ran && h != nil {
+						h.recordRun("peg_history", stableDepegEvery, jobStart, p.depegNextDue(), histOK)
+					}
+				}(start)
+			}
 		}()
 		select {
 		case <-ctx.Done():

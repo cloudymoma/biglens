@@ -244,7 +244,10 @@ func (s *stablecoinService) pegDexSeries(ctx context.Context, span time.Duration
 		return points
 	}
 	for i, p := range points {
-		if i+1 < len(points) && points[i+1].TS[:10] == p.TS[:10] {
+		if len(p.TS) < 10 {
+			continue
+		}
+		if i+1 < len(points) && len(points[i+1].TS) >= 10 && points[i+1].TS[:10] == p.TS[:10] {
 			continue
 		}
 		out = append(out, p)

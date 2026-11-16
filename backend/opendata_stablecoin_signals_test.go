@@ -462,26 +462,26 @@ func TestStableS6Raw(t *testing.T) {
 }
 
 // Circle publishes about 28 days after month-end. With the curated facts the
-// September reports are not out yet on 2026-10-20, and USDC and EURC must not
-// go to watch while Circle is on its usual schedule: the August reports
-// (period end 2026-08-31) stay inside the data-driven limit of 68 days
-// through 2026-11-07.
+// October reports are not out yet on 2026-11-16, and USDC and EURC must not
+// go to watch while Circle is on its usual schedule: the September reports
+// (period end 2026-09-30) stay inside the data-driven limit of 68 days
+// through 2026-12-07.
 func TestStableS6CircleBeforePublication(t *testing.T) {
 	facts := loadStableFacts("", nil)
 	for _, asset := range []string{"usdc", "eurc"} {
 		f := facts.Assets[asset]
-		for d := time.Date(2026, 10, 20, 12, 0, 0, 0, time.UTC); !d.After(time.Date(2026, 11, 7, 12, 0, 0, 0, time.UTC)); d = d.AddDate(0, 0, 1) {
+		for d := time.Date(2026, 11, 16, 12, 0, 0, 0, time.UTC); !d.After(time.Date(2026, 12, 7, 12, 0, 0, 0, time.UTC)); d = d.AddDate(0, 0, 1) {
 			r, stale := stableS6Raw(f, d)
 			if r.Level != stableLevelNormal || stale {
-				t.Fatalf("%s S6 on %s = level %d (%s), stale %v; want normal before the September report is due", asset, d.Format(time.DateOnly),
+				t.Fatalf("%s S6 on %s = level %d (%s), stale %v; want normal before the October report is due", asset, d.Format(time.DateOnly),
 					r.Level, r.Reason, stale)
 			}
 		}
-		// A report still missing on 2026-11-08 is over the limit; the last
-		// maintainer check (2026-10-20) is then older than 14 days, so S6 is
+		// A report still missing on 2026-12-08 is over the limit; the last
+		// maintainer check (2026-11-16) is then older than 14 days, so S6 is
 		// unknown and S13 says the curated facts may be stale.
-		if r, stale := stableS6Raw(f, time.Date(2026, 11, 8, 12, 0, 0, 0, time.UTC)); r.Level != stableLevelUnknown || !stale {
-			t.Errorf("%s S6 on 2026-11-08 = level %d stale %v, want unknown with stale facts", asset, r.Level, stale)
+		if r, stale := stableS6Raw(f, time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC)); r.Level != stableLevelUnknown || !stale {
+			t.Errorf("%s S6 on 2026-12-08 = level %d stale %v, want unknown with stale facts", asset, r.Level, stale)
 		}
 	}
 }
@@ -713,5 +713,158 @@ func TestStableSignalEngineLoadRetry(t *testing.T) {
 	s1 := sigState(t, eng, "usdt", "S1")
 	if s1.State != stableStateWarning || s1.Since != stableFmt(t0) {
 		t.Errorf("usdt S1 after load retry = %+v, want warning since %s", s1, stableFmt(t0))
+	}
+}
+
+func TestStableCommit4Regressions(t *testing.T) {
+	ctx := context.Background()
+
+	// 1. [S-H3] DB-first transition persistence: a transient SQLite failure during saveStableSignals
+	// must NOT mutate in-memory recs or drop the transition event on the next successful apply.
+	store := newTestRiskStore(t)
+	now := time.Date(2026, 11, 16, 12, 0, 0, 0, time.UTC)
+	eng := newStableSignalEngine(store, func() time.Time { return now })
+	facts := loadStableFacts("", nil)
+	depegRes := &stablePegResult{
+		AsOf: now,
+		Assets: map[string]StablePeg{
+			"usdt": {
+				Asset: "usdt", Numeraire: "USD", AsOf: stableFmt(now), VenuesUsed: 2, InputsUsed: 2,
+				Consensus: stableF(0.94), DevBps: stableF(-600), DispBps: stableF(10),
+				Quotes: []StableQuote{
+					{Venue: "coinbase", Included: true, Mid: stableF(0.94)},
+					{Venue: "kraken", Included: true, Mid: stableF(0.94)},
+				},
+			},
+			"usdc": {Asset: "usdc", Numeraire: "USD", AsOf: stableFmt(now), VenuesUsed: 2, InputsUsed: 2, Consensus: stableF(1.0), DevBps: stableF(0)},
+			"eurc": {Asset: "eurc", Numeraire: "EUR", AsOf: stableFmt(now), VenuesUsed: 2, InputsUsed: 2, Consensus: stableF(1.0), DevBps: stableF(0)},
+		},
+	}
+	// Initial load succeeds.
+	if err := eng.apply(ctx, stableSignalInputs{Now: now, Facts: facts}); err != nil {
+		t.Fatal(err)
+	}
+	// Break stable_signal_events so saveStableSignals fails on immediate-critical transition.
+	if _, err := store.db.ExecContext(ctx, `ALTER TABLE stable_signal_events RENAME TO stable_signal_events_bak`); err != nil {
+		t.Fatal(err)
+	}
+	now = now.Add(5 * time.Minute)
+	depegRes.AsOf = now
+	if err := eng.apply(ctx, stableSignalInputs{Now: now, Peg: depegRes, Facts: facts}); err == nil {
+		t.Fatal("expected error when stable_signal_events table is missing")
+	}
+	if s1 := sigState(t, eng, "usdt", "S1"); s1.State == stableStateCritical {
+		t.Fatalf("in-memory S1 mutated to critical despite DB commit failure: %+v", s1)
+	}
+	// Restore table and retry the same sample: S1 must transition to critical AND persist the event!
+	if _, err := store.db.ExecContext(ctx, `ALTER TABLE stable_signal_events_bak RENAME TO stable_signal_events`); err != nil {
+		t.Fatal(err)
+	}
+	if err := eng.apply(ctx, stableSignalInputs{Now: now, Peg: depegRes, Facts: facts}); err != nil {
+		t.Fatalf("retry apply failed: %v", err)
+	}
+	if s1 := sigState(t, eng, "usdt", "S1"); s1.State != stableStateCritical {
+		t.Fatalf("S1 after retry = %+v, want critical", s1)
+	}
+	evs, err := store.stableSignalEvents(ctx, "usdt", 10)
+	if err != nil || len(evs) == 0 || evs[0].Signal != "S1" || evs[0].To != stableStateCritical {
+		t.Fatalf("expected persisted S1 critical transition event, got evs=%+v err=%v", evs, err)
+	}
+
+	// 2. [S-H3] Stall-recovery race: recovering peg sampler clears Stalled before evaluateSignalsFrom runs.
+	clock := time.Date(2026, 11, 16, 13, 0, 0, 0, time.UTC)
+	svc := &stablecoinService{
+		settings: StablecoinConfig{}.settings(),
+		facts:    facts,
+		now:      func() time.Time { return clock },
+		store:    newTestRiskStore(t),
+	}
+	svc.health = newStableHealth(svc.settings, svc.now)
+	svc.peg = newStablePegSampler(svc.settings, svc.store, stableEndpoints{}, nil, svc.now)
+	svc.wireSignals()
+	svc.health.recordRun("peg", stablePegTick, clock, clock.Add(stablePegTick), true)
+	clock = clock.Add(4 * stablePegTick)
+	svc.health.checkStalls()
+	if !svc.health.sampler("peg").Stalled {
+		t.Fatal("expected peg sampler stalled after 4 missed intervals")
+	}
+	// Simulate peg recovery firing onResult before runStablePegOnce's trailing recordRun:
+	recovPeg := *depegRes
+	recovPeg.AsOf = clock
+	svc.peg.mu.Lock()
+	svc.peg.lastResult = &recovPeg
+	svc.peg.mu.Unlock()
+	svc.peg.onResult(ctx)
+	if s1 := sigState(t, svc.signals, "usdt", "S1"); s1.State != stableStateCritical {
+		t.Fatalf("peg stall recovery suppressed S1 critical alert: got %+v", s1)
+	}
+
+	// 3. [S-H5] Whale supply events pre-filter in SQLite before LIMIT 100.
+	var batch []StableSupplyEvent
+	for i := 0; i < 120; i++ {
+		batch = append(batch, StableSupplyEvent{
+			Chain: "eth", TxHash: strings.Repeat("a", 60) + string(rune('0'+i%10)) + string(rune('0'+i/10)),
+			LogIndex: int64(i), Day: "2026-11-16", TS: "2026-11-16T12:30:00Z", Asset: "usdc", Kind: "mint",
+			AmountRaw: "50000000", // 50 USDC small CCTP mint
+		})
+	}
+	batch = append(batch, StableSupplyEvent{
+		Chain: "eth", TxHash: "0xwhale", LogIndex: 1, Day: "2026-11-15", TS: "2026-11-15T08:00:00Z",
+		Asset: "usdt", Kind: "issue", AmountRaw: "500000000000000", // 500M USDT
+	})
+	if err := svc.store.insertStableSupplyEvents(ctx, batch); err != nil {
+		t.Fatal(err)
+	}
+	whaleEvs := svc.bqSupplyEvents(ctx, map[string]bool{"usdt": true, "usdc": true}, clock)
+	if len(whaleEvs) != 1 || whaleEvs[0].Asset != "usdt" {
+		t.Fatalf("bqSupplyEvents dropped $500M mint behind 120 small mints: got %+v", whaleEvs)
+	}
+
+	// 4. [S-M2] Duplicate canonical chain ("Optimism" + "OP Mainnet" -> "op") sums instead of overwriting.
+	c1, c2 := 120_000_000.0, 5_000.0
+	assetView := buildStableSupplyAsset(stableCoreAssets[1], stableSupplyInputs{
+		Llama: stableResult[llamaStableSnapshot]{
+			Has: true, AsOf: clock,
+			Value: llamaStableSnapshot{
+				FetchedAt: clock,
+				Assets: []llamaAsset{{
+					LlamaID: "2", Symbol: "USDC", CirculatingNative: stableF(c1 + c2),
+					Chains: []llamaChain{
+						{Chain: "Optimism", CurrentNative: &c1},
+						{Chain: "OP Mainnet", CurrentNative: &c2},
+					},
+				}},
+			},
+		},
+	})
+	var opAgg *float64
+	for _, ch := range assetView.Chains {
+		if ch.Chain == "op" {
+			opAgg = ch.AggregatorCirculatingNative
+		}
+	}
+	if opAgg == nil || math.Abs(*opAgg-(c1+c2)) > 1e-6 {
+		t.Fatalf("canonical op aggregator supply = %v, want %v", opAgg, c1+c2)
+	}
+
+	// 5. [S-M3] stale3x after 72h for 24h provider ("ecb") that never succeeded, and watch/warning oscillation in stableConfirmStep.
+	hClock := time.Date(2026, 11, 10, 0, 0, 0, 0, time.UTC)
+	ht := newStableHealth(StablecoinConfig{}.settings(), func() time.Time { return hClock })
+	for d := 0; d <= 4; d++ {
+		hClock = time.Date(2026, 11, 10+d, 0, 0, 0, 0, time.UTC)
+		ht.recordFetchAt("ecb", hClock, 10*time.Millisecond, "5xx")
+	}
+	if !ht.stale3x("ecb") {
+		t.Fatal("expected 24h provider 'ecb' with 4 days of failures and no success to be stale3x")
+	}
+
+	var ch stableHyst
+	ch, _, _ = stableConfirmStep(ch, 0)
+	ch, _, _ = stableConfirmStep(ch, 0) // confirmed normal (0)
+	ch, _, _ = stableConfirmStep(ch, 1) // pending watch (1)
+	var lvl int
+	ch, lvl, _ = stableConfirmStep(ch, 2) // oscillated to warning (2) -> must confirm floor watch (1)!
+	if lvl != 1 {
+		t.Fatalf("oscillating watch->warning confirmed level = %d, want 1 (watch)", lvl)
 	}
 }

@@ -145,7 +145,7 @@ func parseKrakenTicker(body []byte, at time.Time) ([]stableVenueQuote, error) {
 		return nil, err
 	}
 	if len(raw.Error) > 0 {
-		return nil, errors.New("kraken error list")
+		return nil, stableKrakenEnvelopeErr(raw.Error)
 	}
 	if len(raw.Result) == 0 {
 		return nil, errors.New("empty result")
@@ -233,6 +233,9 @@ func parseOKXTicker(body []byte, inst string, at time.Time) (stableVenueQuote, e
 	if err := decodeStableObject(body, &raw); err != nil {
 		return q, err
 	}
+	if raw.Code == "50011" {
+		return q, errStableRateLimited
+	}
 	if raw.Code != "0" || len(raw.Data) != 1 || raw.Data[0].InstID != inst {
 		return q, errors.New("unexpected envelope")
 	}
@@ -277,7 +280,24 @@ func parseBinanceTicker(body []byte, symbol string, at time.Time) (stableVenueQu
 	return q, nil
 }
 
-// --- fetching ---
+var errStableRateLimited = errors.New("upstream rate limited")
+
+func stableKrakenEnvelopeErr(errs []string) error {
+	for _, e := range errs {
+		le := strings.ToLower(e)
+		if strings.Contains(le, "too many requests") || strings.Contains(le, "rate limit") {
+			return errStableRateLimited
+		}
+	}
+	return errors.New("kraken error list")
+}
+
+func stableParseErrCode(err error) string {
+	if errors.Is(err, errStableRateLimited) {
+		return "rate_limited"
+	}
+	return "bad_response"
+}
 
 // stableVenueFetcher reads the venue tickers; it keeps the Binance pause.
 type stableVenueFetcher struct {
@@ -294,36 +314,51 @@ func newStableVenueFetcher(ep stableEndpoints, now func() time.Time) *stableVenu
 	return &stableVenueFetcher{ep: ep, now: now}
 }
 
-func (f *stableVenueFetcher) get(ctx context.Context, provider, rawURL string) ([]byte, string) {
+func (f *stableVenueFetcher) rawGet(ctx context.Context, rawURL string) ([]byte, string, time.Duration) {
 	t0 := time.Now()
 	body, code := stableFetch(ctx, rawURL, stableTimeoutSmall, stableMaxBodySmall)
-	if f.onFetch != nil {
-		f.onFetch(provider, time.Since(t0), code)
-	}
-	return body, code
+	return body, code, time.Since(t0)
 }
 
-func (f *stableVenueFetcher) fetchCoinbase(ctx context.Context, product string) stableVenueQuote {
+func (f *stableVenueFetcher) record(provider string, took time.Duration, code string) {
+	if f.onFetch != nil && code != "disabled" && code != "paused" {
+		f.onFetch(provider, took, code)
+	}
+}
+
+func (f *stableVenueFetcher) fetchCoinbaseOne(ctx context.Context, product string) (stableVenueQuote, time.Duration) {
 	at := f.now().UTC()
-	body, code := f.get(ctx, "coinbase", f.ep.CoinbaseBase+"/products/"+url.PathEscape(product)+"/ticker")
+	body, code, took := f.rawGet(ctx, f.ep.CoinbaseBase+"/products/"+url.PathEscape(product)+"/ticker")
 	if code == "not_found" {
 		code = "disabled" // the product is not listed: not an outage
 	}
-	return stableQuoteOrCode("coinbase", product, at, code, func() (stableVenueQuote, error) { return parseCoinbaseTicker(body, product, at) })
+	return stableQuoteOrCode("coinbase", product, at, code, func() (stableVenueQuote, error) { return parseCoinbaseTicker(body, product, at) }), took
 }
 
-func (f *stableVenueFetcher) fetchKraken(ctx context.Context) []stableVenueQuote {
+func (f *stableVenueFetcher) fetchCoinbase(ctx context.Context, product string) stableVenueQuote {
+	q, took := f.fetchCoinbaseOne(ctx, product)
+	f.record("coinbase", took, q.Code)
+	return q
+}
+
+func (f *stableVenueFetcher) fetchKrakenOne(ctx context.Context) ([]stableVenueQuote, time.Duration, string) {
 	at := f.now().UTC()
-	body, code := f.get(ctx, "kraken", f.ep.KrakenBase+"/0/public/Ticker?pair="+stableKrakenRequest)
+	body, code, took := f.rawGet(ctx, f.ep.KrakenBase+"/0/public/Ticker?pair="+stableKrakenRequest)
 	var qs []stableVenueQuote
 	if code == "" {
 		var err error
 		if qs, err = parseKrakenTicker(body, at); err != nil {
-			code = "bad_response"
+			code = stableParseErrCode(err)
+		} else {
+			for _, q := range qs {
+				if q.Code != "" {
+					code = q.Code
+					break
+				}
+			}
 		}
 	}
-	if code != "" {
-		qs = qs[:0]
+	if code != "" && len(qs) == 0 {
 		for _, p := range stableVenuePairs {
 			if p.Venue == "kraken" {
 				q, _ := newStableQuote("kraken", p.Pair, at)
@@ -332,22 +367,40 @@ func (f *stableVenueFetcher) fetchKraken(ctx context.Context) []stableVenueQuote
 			}
 		}
 	}
+	return qs, took, code
+}
+
+func (f *stableVenueFetcher) fetchKraken(ctx context.Context) []stableVenueQuote {
+	qs, took, code := f.fetchKrakenOne(ctx)
+	f.record("kraken", took, code)
 	return qs
 }
 
-func (f *stableVenueFetcher) fetchBitstamp(ctx context.Context, pair string) stableVenueQuote {
+func (f *stableVenueFetcher) fetchBitstampOne(ctx context.Context, pair string) (stableVenueQuote, time.Duration) {
 	at := f.now().UTC()
-	body, code := f.get(ctx, "bitstamp", f.ep.BitstampBase+"/api/v2/ticker/"+url.PathEscape(pair)+"/")
-	return stableQuoteOrCode("bitstamp", pair, at, code, func() (stableVenueQuote, error) { return parseBitstampTicker(body, pair, at) })
+	body, code, took := f.rawGet(ctx, f.ep.BitstampBase+"/api/v2/ticker/"+url.PathEscape(pair)+"/")
+	return stableQuoteOrCode("bitstamp", pair, at, code, func() (stableVenueQuote, error) { return parseBitstampTicker(body, pair, at) }), took
+}
+
+func (f *stableVenueFetcher) fetchBitstamp(ctx context.Context, pair string) stableVenueQuote {
+	q, took := f.fetchBitstampOne(ctx, pair)
+	f.record("bitstamp", took, q.Code)
+	return q
+}
+
+func (f *stableVenueFetcher) fetchOKXOne(ctx context.Context, inst string) (stableVenueQuote, time.Duration) {
+	at := f.now().UTC()
+	body, code, took := f.rawGet(ctx, f.ep.OKXBase+"/api/v5/market/ticker?instId="+url.QueryEscape(inst))
+	return stableQuoteOrCode("okx", inst, at, code, func() (stableVenueQuote, error) { return parseOKXTicker(body, inst, at) }), took
 }
 
 func (f *stableVenueFetcher) fetchOKX(ctx context.Context, inst string) stableVenueQuote {
-	at := f.now().UTC()
-	body, code := f.get(ctx, "okx", f.ep.OKXBase+"/api/v5/market/ticker?instId="+url.QueryEscape(inst))
-	return stableQuoteOrCode("okx", inst, at, code, func() (stableVenueQuote, error) { return parseOKXTicker(body, inst, at) })
+	q, took := f.fetchOKXOne(ctx, inst)
+	f.record("okx", took, q.Code)
+	return q
 }
 
-func (f *stableVenueFetcher) fetchBinance(ctx context.Context, symbol string) stableVenueQuote {
+func (f *stableVenueFetcher) fetchBinanceOne(ctx context.Context, symbol string) (stableVenueQuote, time.Duration) {
 	at := f.now().UTC()
 	f.mu.Lock()
 	paused := at.Before(f.binanceUntil)
@@ -355,15 +408,21 @@ func (f *stableVenueFetcher) fetchBinance(ctx context.Context, symbol string) st
 	if paused {
 		q, _ := newStableQuote("binance", symbol, at)
 		q.Code = "paused"
-		return q
+		return q, 0
 	}
-	body, code := f.get(ctx, "binance", f.ep.BinanceBase+"/api/v3/ticker/24hr?symbol="+url.QueryEscape(symbol))
+	body, code, took := f.rawGet(ctx, f.ep.BinanceBase+"/api/v3/ticker/24hr?symbol="+url.QueryEscape(symbol))
 	if code == "geo_blocked" || code == "blocked" {
 		f.mu.Lock()
 		f.binanceUntil = at.Add(stableBinancePause)
 		f.mu.Unlock()
 	}
-	return stableQuoteOrCode("binance", symbol, at, code, func() (stableVenueQuote, error) { return parseBinanceTicker(body, symbol, at) })
+	return stableQuoteOrCode("binance", symbol, at, code, func() (stableVenueQuote, error) { return parseBinanceTicker(body, symbol, at) }), took
+}
+
+func (f *stableVenueFetcher) fetchBinance(ctx context.Context, symbol string) stableVenueQuote {
+	q, took := f.fetchBinanceOne(ctx, symbol)
+	f.record("binance", took, q.Code)
+	return q
 }
 
 // binancePausedUntil reports the end of the current Binance pause (zero if none).
@@ -379,7 +438,7 @@ func stableQuoteOrCode(venue, pair string, at time.Time, code string, parse func
 		if err == nil {
 			return q
 		}
-		code = "bad_response"
+		code = stableParseErrCode(err)
 	}
 	q, _ := newStableQuote(venue, pair, at)
 	q.Code = code
@@ -390,14 +449,25 @@ func stableQuoteOrCode(venue, pair string, at time.Time, code string, parse func
 // concurrently. Pairs of a disabled provider come back with Code disabled
 // and no upstream call.
 func (f *stableVenueFetcher) fetchAll(ctx context.Context, enabled map[string]bool) []stableVenueQuote {
+	type venueObs struct {
+		provider string
+		took     time.Duration
+		code     string
+	}
 	var (
 		mu  sync.Mutex
 		out []stableVenueQuote
+		obs []venueObs
 		g   errgroup.Group
 	)
 	add := func(qs ...stableVenueQuote) {
 		mu.Lock()
 		out = append(out, qs...)
+		mu.Unlock()
+	}
+	addObs := func(provider string, took time.Duration, code string) {
+		mu.Lock()
+		obs = append(obs, venueObs{provider: provider, took: took, code: code})
 		mu.Unlock()
 	}
 	krakenDone := false
@@ -413,19 +483,56 @@ func (f *stableVenueFetcher) fetchAll(ctx context.Context, enabled map[string]bo
 		case "kraken":
 			if !krakenDone {
 				krakenDone = true
-				g.Go(func() error { add(f.fetchKraken(ctx)...); return nil })
+				g.Go(func() error {
+					qs, took, code := f.fetchKrakenOne(ctx)
+					addObs("kraken", took, code)
+					add(qs...)
+					return nil
+				})
 			}
 		case "coinbase":
-			g.Go(func() error { add(f.fetchCoinbase(ctx, p.Pair)); return nil })
+			g.Go(func() error {
+				q, took := f.fetchCoinbaseOne(ctx, p.Pair)
+				addObs("coinbase", took, q.Code)
+				add(q)
+				return nil
+			})
 		case "bitstamp":
-			g.Go(func() error { add(f.fetchBitstamp(ctx, p.Pair)); return nil })
+			g.Go(func() error {
+				q, took := f.fetchBitstampOne(ctx, p.Pair)
+				addObs("bitstamp", took, q.Code)
+				add(q)
+				return nil
+			})
 		case "okx":
-			g.Go(func() error { add(f.fetchOKX(ctx, p.Pair)); return nil })
+			g.Go(func() error {
+				q, took := f.fetchOKXOne(ctx, p.Pair)
+				addObs("okx", took, q.Code)
+				add(q)
+				return nil
+			})
 		case "binance":
-			g.Go(func() error { add(f.fetchBinance(ctx, p.Pair)); return nil })
+			g.Go(func() error {
+				q, took := f.fetchBinanceOne(ctx, p.Pair)
+				addObs("binance", took, q.Code)
+				add(q)
+				return nil
+			})
 		}
 	}
 	_ = g.Wait()
+	// Record ok calls before error calls so a concurrent sibling success
+	// within the same batch never masks a failing pair on the same venue.
+	for _, o := range obs {
+		if o.code == "" {
+			f.record(o.provider, o.took, "")
+		}
+	}
+	for _, o := range obs {
+		if o.code != "" {
+			f.record(o.provider, o.took, o.code)
+		}
+	}
 	// Report in stableVenuePairs order.
 	order := map[string]int{}
 	for i, p := range stableVenuePairs {

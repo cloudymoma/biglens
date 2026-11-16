@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"net/url"
 	"sort"
 	"strconv"
@@ -81,10 +82,13 @@ func (s llamaStableSnapshot) core(asset string) (llamaAsset, bool) {
 // llamaNativeFromUSD converts a DefiLlama list value (USD) into native units
 // with the same-response price; unknown inputs give null, never a guess.
 func llamaNativeFromUSD(valueUSD, priceUSD *float64) *float64 {
-	if valueUSD == nil || priceUSD == nil || !(*priceUSD > 0) {
+	if valueUSD == nil || priceUSD == nil || !(*priceUSD > 0) || math.IsNaN(*valueUSD) || math.IsInf(*valueUSD, 0) || math.IsInf(*priceUSD, 0) {
 		return nil
 	}
 	v := *valueUSD / *priceUSD
+	if math.IsNaN(v) || math.IsInf(v, 0) {
+		return nil
+	}
 	return &v
 }
 

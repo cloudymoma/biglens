@@ -24,24 +24,36 @@ func (s *stablecoinService) wireSignals() {
 		return
 	}
 	s.signals = newStableSignalEngine(s.store, s.now)
-	eval := func(ctx context.Context) { s.evaluateSignals(ctx) }
 	if s.peg != nil {
-		s.peg.onResult = eval
+		s.peg.onResult = func(ctx context.Context) { s.evaluateSignalsFrom(ctx, "peg") }
 	}
 	if s.supply != nil {
-		s.supply.onState = eval
+		s.supply.onState = func(ctx context.Context) { s.evaluateSignalsFrom(ctx, "supply") }
 	}
 	if s.controls != nil {
-		s.controls.onSaved = eval
+		s.controls.onSaved = func(ctx context.Context) { s.evaluateSignalsFrom(ctx, "controls") }
 	}
 }
 
 // evaluateSignals runs the engine on the latest inputs.
 func (s *stablecoinService) evaluateSignals(ctx context.Context) {
+	s.evaluateSignalsFrom(ctx, "")
+}
+
+func (s *stablecoinService) evaluateSignalsFrom(ctx context.Context, completedSampler string) {
 	if s == nil || s.signals == nil {
 		return
 	}
-	if err := s.signals.apply(ctx, s.signalInputs(ctx)); err != nil {
+	if completedSampler != "" && s.health != nil {
+		s.health.noteProgress(completedSampler, s.now().UTC())
+	}
+	s.sigMu.Lock()
+	defer s.sigMu.Unlock()
+	in := s.signalInputs(ctx)
+	if completedSampler == "peg" {
+		in.PegStalled = false
+	}
+	if err := s.signals.apply(ctx, in); err != nil {
 		slog.Warn("stablecoin signals", "error", err)
 	}
 }

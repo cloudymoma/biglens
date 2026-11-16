@@ -226,18 +226,24 @@ func stableRoundPtr(v *float64, digits int) *float64 {
 
 // --- sampled signals: S1, S2, S3, S13 ---
 
-// stableVenuePrices is each venue's price in a sample: the median of its
-// included inputs.
+// stableVenuePrices is each venue's price in a sample: the volume-weighted
+// median of its included inputs (matching consensus.go).
 func stableVenuePrices(p StablePeg) map[string]float64 {
-	mids := map[string][]float64{}
+	mids := map[string][]stableWV{}
 	for _, q := range p.Quotes {
 		if q.Included && q.Mid != nil {
-			mids[q.Venue] = append(mids[q.Venue], *q.Mid)
+			w := 1.0
+			if q.Weight != nil && *q.Weight > 0 {
+				w = *q.Weight
+			} else if q.VolUSD != nil && *q.VolUSD > 0 {
+				w = *q.VolUSD
+			}
+			mids[q.Venue] = append(mids[q.Venue], stableWV{v: *q.Mid, w: w})
 		}
 	}
 	out := make(map[string]float64, len(mids))
 	for v, m := range mids {
-		out[v] = stableMedian(m)
+		out[v] = stableWeightedMedian(m)
 	}
 	return out
 }
@@ -466,6 +472,11 @@ func stableS4Raw(in stableFlowInput) stableRaw {
 	}
 	med := map[string]float64{}
 	for i := stableS4MedianPoints - 1; i < len(in.Points); i++ {
+		dEnd, errEnd := time.Parse(time.DateOnly, in.Points[i].Day)
+		dStart, errStart := time.Parse(time.DateOnly, in.Points[i-stableS4MedianPoints+1].Day)
+		if errEnd != nil || errStart != nil || !dStart.AddDate(0, 0, stableS4MedianPoints-1).Equal(dEnd) {
+			continue
+		}
 		w := make([]float64, 0, stableS4MedianPoints)
 		for j := i - stableS4MedianPoints + 1; j <= i; j++ {
 			w = append(w, in.Points[j].Value)
@@ -478,7 +489,13 @@ func stableS4Raw(in stableFlowInput) stableRaw {
 		return stableUnknownRaw(r, "bad day "+last.Day)
 	}
 	r.AsOf = day
-	cur := med[last.Day]
+	cur, hasCur := med[last.Day]
+	if !hasCur {
+		if stableFlowDayStale(day, in.Now) {
+			return stableUnknownRaw(r, "supply data stale")
+		}
+		return stableUnknownRaw(r, stableReasonWarmingUp)
+	}
 	change := func(back int) *float64 {
 		prev, ok := med[day.AddDate(0, 0, -back).Format(time.DateOnly)]
 		if !ok || !(prev > 0) {
@@ -928,11 +945,16 @@ func stableConfirmStep(h stableHyst, level int) (stableHyst, int, bool) {
 	}
 	if h.PendingCount > 0 && h.Pending == level {
 		h.PendingCount++
+	} else if h.Confirmed && h.PendingCount > 0 && h.Pending > h.Level && level > h.Level {
+		// Oscillating between elevated levels (e.g., watch <-> warning) confirms
+		// their common floor rather than resetting PendingCount to 1 forever.
+		h.Pending = min(h.Pending, level)
+		h.PendingCount++
 	} else {
 		h.Pending, h.PendingCount = level, 1
 	}
 	if h.PendingCount >= stableConfirmSamples {
-		h.Level, h.Confirmed, h.PendingCount = level, true, 0
+		h.Level, h.Confirmed, h.PendingCount = h.Pending, true, 0
 	}
 	return h, h.Level, h.Confirmed
 }

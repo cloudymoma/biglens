@@ -131,7 +131,15 @@ func stableEvalMarket(raw stableVenueQuote, kind, numeraire string, now time.Tim
 		return q
 	}
 	bid, ask := raw.Bid, raw.Ask
+	if !(bid > 0) || !(ask >= bid) || math.IsNaN(bid) || math.IsNaN(ask) || math.IsInf(bid, 0) || math.IsInf(ask, 0) {
+		q.ExcludeReason = "bad_response"
+		return q
+	}
 	mid := (bid + ask) / 2
+	if !(mid > 0) || math.IsNaN(mid) || math.IsInf(mid, 0) {
+		q.ExcludeReason = "bad_response"
+		return q
+	}
 	q.Bid, q.Ask, q.Mid = stableF(bid), stableF(ask), stableF(mid)
 	// The age counts from the fetch for every venue (§5.2). A venue's own
 	// time only flags a malformed response when it runs more than the
@@ -301,10 +309,16 @@ func stableAggregate(inputs []stablePegInput) (string, *float64, *float64, []str
 	shareWithin := func(v string, groupShare float64) {
 		var sum float64
 		for _, i := range groups[v] {
-			sum += inputs[i].weight
+			if inputs[i].weight > 0 && !math.IsNaN(inputs[i].weight) && !math.IsInf(inputs[i].weight, 0) {
+				sum += inputs[i].weight
+			}
 		}
 		for _, i := range groups[v] {
-			weights[i] = groupShare * inputs[i].weight / sum
+			if sum > 0 {
+				weights[i] = groupShare * inputs[i].weight / sum
+			} else if len(groups[v]) > 0 {
+				weights[i] = groupShare / float64(len(groups[v]))
+			}
 		}
 	}
 	switch len(venues) {
@@ -324,14 +338,18 @@ func stableAggregate(inputs []stablePegInput) (string, *float64, *float64, []str
 	sums := map[string]float64{}
 	var total float64
 	for i, in := range inputs {
-		capped[i] = in.weight
-		sums[in.venue] += in.weight
-		total += in.weight
+		w := in.weight
+		if !(w > 0) || math.IsNaN(w) || math.IsInf(w, 0) {
+			w = 0
+		}
+		capped[i] = w
+		sums[in.venue] += w
+		total += w
 	}
 	cappedSums := map[string]float64{}
 	for v, s := range sums {
 		cappedSums[v] = s
-		if others := total - s; s > others {
+		if others := total - s; s > others && s > 0 {
 			cappedSums[v] = others
 			for _, i := range groups[v] {
 				capped[i] *= others / s
@@ -343,11 +361,19 @@ func stableAggregate(inputs []stablePegInput) (string, *float64, *float64, []str
 		cappedTotal += capped[i]
 	}
 	for i := range inputs {
-		weights[i] = capped[i] / cappedTotal
+		if cappedTotal > 0 {
+			weights[i] = capped[i] / cappedTotal
+		} else if len(inputs) > 0 {
+			weights[i] = 1.0 / float64(len(inputs))
+		}
 	}
 	var xs []stableWV
 	for _, v := range venues {
-		xs = append(xs, stableWV{groupPrice(v), cappedSums[v]})
+		w := cappedSums[v]
+		if cappedTotal <= 0 {
+			w = 1
+		}
+		xs = append(xs, stableWV{groupPrice(v), w})
 	}
 	return "ok", stableF(stableWeightedMedian(xs)), nil, venues, weights
 }

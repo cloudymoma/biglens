@@ -170,13 +170,18 @@ func parseBitstampOHLC(body []byte, wantPair string) ([]stableOHLC, error) {
 
 func (f *stableVenueFetcher) fetchBitstampOHLC(ctx context.Context, pair, label string, start time.Time, limit int) ([]stableOHLC, string) {
 	u := fmt.Sprintf("%s/api/v2/ohlc/%s/?step=86400&limit=%d&start=%d", f.ep.BitstampBase, url.PathEscape(pair), limit, start.Unix())
-	body, code := f.get(ctx, "bitstamp", u)
+	body, code, took := f.rawGet(ctx, u)
+	var rows []stableOHLC
+	if code == "" {
+		var err error
+		rows, err = parseBitstampOHLC(body, label)
+		if err != nil {
+			code = stableParseErrCode(err)
+		}
+	}
+	f.record("bitstamp", took, code)
 	if code != "" {
 		return nil, code
-	}
-	rows, err := parseBitstampOHLC(body, label)
-	if err != nil {
-		return nil, "bad_response"
 	}
 	return rows, ""
 }
@@ -193,7 +198,7 @@ func parseKrakenOHLC(body []byte, wantPair string) ([]stableOHLC, error) {
 		return nil, err
 	}
 	if len(raw.Error) > 0 {
-		return nil, errors.New("kraken error list")
+		return nil, stableKrakenEnvelopeErr(raw.Error)
 	}
 	arrRaw, ok := raw.Result[wantPair]
 	if !ok {
@@ -230,13 +235,18 @@ func (f *stableVenueFetcher) fetchKrakenOHLC(ctx context.Context, pair string, s
 		sinceSec = since.Unix()
 	}
 	u := fmt.Sprintf("%s/0/public/OHLC?pair=%s&interval=1440&since=%d", f.ep.KrakenBase, url.QueryEscape(pair), sinceSec)
-	body, code := f.get(ctx, "kraken", u)
+	body, code, took := f.rawGet(ctx, u)
+	var rows []stableOHLC
+	if code == "" {
+		var err error
+		rows, err = parseKrakenOHLC(body, pair)
+		if err != nil {
+			code = stableParseErrCode(err)
+		}
+	}
+	f.record("kraken", took, code)
 	if code != "" {
 		return nil, code
-	}
-	rows, err := parseKrakenOHLC(body, pair)
-	if err != nil {
-		return nil, "bad_response"
 	}
 	return rows, ""
 }
@@ -641,7 +651,7 @@ func stableClassifyDepeg(in stableDepegInputs) stableDepegHistory {
 			continue
 		}
 		if in.Numeraire == "EUR" {
-			if c.Day < stableKrakenEURCStartDay && c.Close != nil && c.Volume != nil && *c.Volume >= stableBitstampEURCMinVolume {
+			if c.Close != nil && c.Volume != nil && *c.Volume >= stableBitstampEURCMinVolume {
 				at(c.Day).eurBitstamp = c
 			}
 		} else if c.Low != nil {
@@ -758,7 +768,9 @@ func stableClassifyDepeg(in stableDepegInputs) stableDepegHistory {
 		switch {
 		case closeDev != nil && stableBpsAtLeast(*closeDev, lastThr):
 			last(k, closeSrc, closeLabel, lastThr, *closeDev)
-		case d.roll != nil && d.roll.MinutesGE100 != nil && *d.roll.MinutesGE100 >= stableIntradayMinutes:
+		case in.Numeraire == "EUR" && d.roll != nil && d.roll.MinutesGE30 != nil && *d.roll.MinutesGE30 >= stableIntradayMinutes:
+			last(k, "consensus_intraday", "consensus intraday", lastThr, stableWorstDev(d.roll.MinDevBps, d.roll.MaxDevBps))
+		case in.Numeraire != "EUR" && d.roll != nil && d.roll.MinutesGE100 != nil && *d.roll.MinutesGE100 >= stableIntradayMinutes:
 			last(k, "consensus_intraday", "consensus intraday", stableLastDevBps, stableWorstDev(d.roll.MinDevBps, d.roll.MaxDevBps))
 		case marker != nil:
 			last(k, stablePegSourceBitstamp, "Bitstamp low", stableLastDevBps, marker.LowDevBps)

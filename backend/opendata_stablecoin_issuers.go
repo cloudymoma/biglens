@@ -69,6 +69,8 @@ type circleCoin struct {
 	TotalNative *float64
 	Chains      []circleChain
 	UpdatedAt   time.Time // newest chain updateDate
+	FetchedAt   time.Time // fetch time of this coin's snapshot
+	Stale       bool      // carried forward from an earlier fetch because the latest omitted Symbol
 }
 
 type circleChain struct {
@@ -125,6 +127,7 @@ func parseCircleStablecoins(body []byte, fetchedAt time.Time) (circleSnapshot, e
 				}
 			}
 			sort.Slice(coin.Chains, func(i, j int) bool { return coin.Chains[i].Chain < coin.Chains[j].Chain })
+			coin.FetchedAt = fetchedAt
 			out.Coins[want] = coin
 			break
 		}

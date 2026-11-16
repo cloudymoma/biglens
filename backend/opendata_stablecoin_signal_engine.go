@@ -66,8 +66,22 @@ func newStableSignalEngine(store *riskStore, now func() time.Time) *stableSignal
 	return &stableSignalEngine{store: store, now: now, recs: map[string]*stableSignalRecord{}}
 }
 
+func cloneStableSignalRecord(r *stableSignalRecord) *stableSignalRecord {
+	if r == nil {
+		return nil
+	}
+	cp := *r
+	if r.Inputs != nil {
+		cp.Inputs = make(map[string]any, len(r.Inputs))
+		for k, v := range r.Inputs {
+			cp.Inputs[k] = v
+		}
+	}
+	return &cp
+}
+
 // apply evaluates every signal of every core asset on in and persists the
-// result.
+// result before committing state transitions in memory.
 func (e *stableSignalEngine) apply(ctx context.Context, in stableSignalInputs) error {
 	e.mu.Lock()
 	defer e.mu.Unlock()
@@ -83,22 +97,29 @@ func (e *stableSignalEngine) apply(ctx context.Context, in stableSignalInputs) e
 			e.loaded = true
 		}
 	}
-	now := in.Now
-	newPeg := in.Peg != nil && in.Peg.AsOf.After(e.pegAsOf)
-	if newPeg {
-		e.pegAsOf = in.Peg.AsOf
+	workRecs := make(map[string]*stableSignalRecord, len(e.recs))
+	for k, r := range e.recs {
+		workRecs[k] = cloneStableSignalRecord(r)
 	}
-	newSupply := in.Supply != nil && in.Supply.AsOf.After(e.supplyAsOf)
+	nextPegAsOf := e.pegAsOf
+	nextSupplyAsOf := e.supplyAsOf
+
+	now := in.Now
+	newPeg := in.Peg != nil && in.Peg.AsOf.After(nextPegAsOf)
+	if newPeg {
+		nextPegAsOf = in.Peg.AsOf
+	}
+	newSupply := in.Supply != nil && in.Supply.AsOf.After(nextSupplyAsOf)
 	if newSupply {
-		e.supplyAsOf = in.Supply.AsOf
+		nextSupplyAsOf = in.Supply.AsOf
 	}
 	var events []stableSignalEvent
 	set := func(asset, id, state, reason string, raw stableRaw, hyst *stableHyst) {
 		key := asset + "|" + id
-		rec, ok := e.recs[key]
+		rec, ok := workRecs[key]
 		if !ok {
 			rec = &stableSignalRecord{Asset: asset, Signal: id, State: state, Since: now}
-			e.recs[key] = rec
+			workRecs[key] = rec
 		}
 		if rec.State != state {
 			events = append(events, stableSignalEvent{TS: now, Asset: asset, Signal: id, From: rec.State, To: state, Reason: reason,
@@ -121,7 +142,7 @@ func (e *stableSignalEngine) apply(ctx context.Context, in stableSignalInputs) e
 		set(asset, id, state, reason, raw, nil)
 	}
 	sampled := func(asset, id string, raw stableRaw, thr [4]float64) {
-		rec := e.recs[asset+"|"+id]
+		rec := workRecs[asset+"|"+id]
 		var h stableHyst
 		if rec != nil {
 			h = rec.Hyst
@@ -134,7 +155,7 @@ func (e *stableSignalEngine) apply(ctx context.Context, in stableSignalInputs) e
 	}
 	// placeholder keeps a signal that has had no sample yet at unknown.
 	placeholder := func(asset, id, reason string) {
-		if _, ok := e.recs[asset+"|"+id]; !ok {
+		if _, ok := workRecs[asset+"|"+id]; !ok {
 			set(asset, id, stableStateUnknown, reason, newStableRaw(), nil)
 		}
 	}
@@ -172,15 +193,15 @@ func (e *stableSignalEngine) apply(ctx context.Context, in stableSignalInputs) e
 			placeholder(asset, id, stableReasonWarmingUp)
 		}
 		if in.PegStalled {
-			stalled := "peg sampler stalled: no sample since " + stableFmt(e.pegAsOf)
+			stalled := "peg sampler stalled: no sample since " + stableFmt(nextPegAsOf)
 			for _, id := range []string{"S1", "S2", "S3"} {
-				if rec := e.recs[asset+"|"+id]; rec.State != stableStateNA {
+				if rec := workRecs[asset+"|"+id]; rec.State != stableStateNA {
 					raw := newStableRaw()
 					raw.Summary = stalled
 					set(asset, id, stableStateUnknown, stalled, raw, nil)
 				}
 			}
-			if rec := e.recs[asset+"|S13"]; stableLevelOf(rec.State) < stableLevelWatch {
+			if rec := workRecs[asset+"|S13"]; stableLevelOf(rec.State) < stableLevelWatch {
 				raw := newStableRaw()
 				raw.Summary, raw.Inputs = stalled, map[string]any{"stalled_samplers": []string{"peg"}}
 				set(asset, "S13", stableStateWatch, "", raw, nil)
@@ -188,7 +209,7 @@ func (e *stableSignalEngine) apply(ctx context.Context, in stableSignalInputs) e
 		}
 
 		// Confirmed: S12 (aggregator half confirmed here) and S8.
-		e.applyS12(asset, supply, newSupply, set)
+		e.applyS12(workRecs, asset, supply, newSupply, set)
 		level(asset, "S8", stableS8Raw(asset, in.Controls, in.ControlEvents, in.ControlsEnabled, now))
 
 		// Level-triggered.
@@ -203,21 +224,30 @@ func (e *stableSignalEngine) apply(ctx context.Context, in stableSignalInputs) e
 		level(asset, "S11", stableS11Raw(facts))
 	}
 	if e.store == nil || !e.loaded {
+		e.recs = workRecs
+		e.pegAsOf = nextPegAsOf
+		e.supplyAsOf = nextSupplyAsOf
 		return nil
 	}
-	recs := make([]stableSignalRecord, 0, len(e.recs))
-	for _, r := range e.recs {
+	recs := make([]stableSignalRecord, 0, len(workRecs))
+	for _, r := range workRecs {
 		recs = append(recs, *r)
 	}
-	return e.store.saveStableSignals(ctx, recs, events)
+	if err := e.store.saveStableSignals(ctx, recs, events); err != nil {
+		return err
+	}
+	e.recs = workRecs
+	e.pegAsOf = nextPegAsOf
+	e.supplyAsOf = nextSupplyAsOf
+	return nil
 }
 
 // applyS12 combines the confirmed aggregator comparison with the on-chain
 // comparison, which its sampler already confirms. Until the aggregator half
 // is confirmed S12 is warming up, unless the on-chain half is at warning.
-func (e *stableSignalEngine) applyS12(asset string, supply *StableSupplyAsset, newSupply bool,
+func (e *stableSignalEngine) applyS12(workRecs map[string]*stableSignalRecord, asset string, supply *StableSupplyAsset, newSupply bool,
 	set func(asset, id, state, reason string, raw stableRaw, hyst *stableHyst)) {
-	rec := e.recs[asset+"|S12"]
+	rec := workRecs[asset+"|S12"]
 	var h stableHyst
 	if rec != nil {
 		h = rec.Hyst

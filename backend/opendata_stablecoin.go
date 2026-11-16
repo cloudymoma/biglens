@@ -3,6 +3,8 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
+	"io"
 	"net/http"
 	"os"
 	"sync"
@@ -25,10 +27,29 @@ type stablecoinService struct {
 	// gas is the last-good copy of the gas-live transfer costs, refreshed by
 	// every controls run (§8.3).
 	gas *stableGasLastGood
+	// sigMu serializes signal input snapshots + engine.apply so concurrent
+	// sampler callbacks never apply out-of-order snapshots.
+	sigMu sync.Mutex
 	// signals runs the §6 signal policies after every sample (wireSignals).
 	signals *stableSignalEngine
 	// bqRunner holds the BigQuery syncers for scheduled and manual runs.
 	bqRunner *stableBQRunner
+}
+
+func readStableFactsFile(path string) ([]byte, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	b, err := io.ReadAll(io.LimitReader(f, stableMaxBodySmall+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(b)) > stableMaxBodySmall {
+		return nil, fmt.Errorf("facts file exceeds %d bytes", stableMaxBodySmall)
+	}
+	return b, nil
 }
 
 func newStablecoinService(cfg *Config) *stablecoinService {
@@ -40,7 +61,7 @@ func newStablecoinService(cfg *Config) *stablecoinService {
 	if !s.Enabled {
 		return nil
 	}
-	return &stablecoinService{settings: s, facts: loadStableFacts(s.FactsFile, os.ReadFile), now: time.Now, gas: newStableGasLastGood()}
+	return &stablecoinService{settings: s, facts: loadStableFacts(s.FactsFile, readStableFactsFile), now: time.Now, gas: newStableGasLastGood()}
 }
 
 // providerEnabled reports whether a provider key may be called; false means

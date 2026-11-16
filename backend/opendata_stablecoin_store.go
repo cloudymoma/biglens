@@ -549,6 +549,84 @@ ON CONFLICT(update_id) DO NOTHING`, r.UpdateID, r.TotalAssetsUSD, r.TotalLiabili
 	return err
 }
 
+// saveStableSupplyTick atomically persists one supply tick's Tether updates,
+// hourly supply snapshots, daily supply rollups, and per-chain daily rollups.
+func (s *riskStore) saveStableSupplyTick(ctx context.Context, tether []stableTetherSnapshot, rows []stableSupplySnapshot, daily []stableSupplyDaily, chainDaily []stableChainDaily) error {
+	if len(tether) == 0 && len(rows) == 0 && len(daily) == 0 && len(chainDaily) == 0 {
+		return nil
+	}
+	if err := s.ensureStableSchema(ctx); err != nil {
+		return err
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	for _, r := range tether {
+		if _, err := tx.ExecContext(ctx, `
+INSERT INTO stable_tether_snapshots (update_id, total_assets_usd, total_liabilities_usd, shareholder_equity_usd, chains_json, fetched_at)
+VALUES (?, ?, ?, ?, ?, ?)
+ON CONFLICT(update_id) DO NOTHING`, r.UpdateID, r.TotalAssetsUSD, r.TotalLiabilitiesUSD, r.ShareholderEquityUSD, r.ChainsJSON, stableTS(r.FetchedAt)); err != nil {
+			return err
+		}
+	}
+	if len(rows) > 0 {
+		stmt, err := tx.PrepareContext(ctx, `
+INSERT INTO stable_supply_snapshots (ts, asset, chain, source, circulating_native, onchain_total_native, unissued_native, quarantined_native, fetched_at)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+ON CONFLICT(ts, asset, chain, source) DO NOTHING`)
+		if err != nil {
+			return err
+		}
+		defer stmt.Close()
+		for _, r := range rows {
+			if _, err := stmt.ExecContext(ctx, stableTS(r.TS), r.Asset, r.Chain, r.Source,
+				r.CirculatingNative, r.OnchainTotalNative, r.UnissuedNative, r.QuarantinedNative, stableTS(r.FetchedAt)); err != nil {
+				return err
+			}
+		}
+	}
+	if len(daily) > 0 {
+		stmt, err := tx.PrepareContext(ctx, `
+INSERT INTO stable_supply_daily (day, asset, source, circulating_native, circulating_usd, updated_at)
+VALUES (?, ?, ?, ?, ?, ?)
+ON CONFLICT(day, asset, source) DO UPDATE SET
+  circulating_native = excluded.circulating_native,
+  circulating_usd = excluded.circulating_usd,
+  updated_at = excluded.updated_at
+WHERE excluded.updated_at >= stable_supply_daily.updated_at`)
+		if err != nil {
+			return err
+		}
+		defer stmt.Close()
+		for _, r := range daily {
+			if _, err := stmt.ExecContext(ctx, r.Day, r.Asset, r.Source, r.CirculatingNative, r.CirculatingUSD, stableTS(r.UpdatedAt)); err != nil {
+				return err
+			}
+		}
+	}
+	if len(chainDaily) > 0 {
+		stmt, err := tx.PrepareContext(ctx, `
+INSERT INTO stable_chain_daily (day, asset, chain, source, circulating_native, updated_at)
+VALUES (?, ?, ?, ?, ?, ?)
+ON CONFLICT(day, asset, chain, source) DO UPDATE SET
+  circulating_native = excluded.circulating_native,
+  updated_at = excluded.updated_at
+WHERE excluded.updated_at >= stable_chain_daily.updated_at`)
+		if err != nil {
+			return err
+		}
+		defer stmt.Close()
+		for _, r := range chainDaily {
+			if _, err := stmt.ExecContext(ctx, r.Day, r.Asset, r.Chain, r.Source, r.CirculatingNative, stableTS(r.UpdatedAt)); err != nil {
+				return err
+			}
+		}
+	}
+	return tx.Commit()
+}
+
 // stableTetherSnapshots returns the newest Tether updates first.
 func (s *riskStore) stableTetherSnapshots(ctx context.Context, limit int) ([]stableTetherSnapshot, error) {
 	if err := s.ensureStableSchema(ctx); err != nil {
@@ -1062,6 +1140,46 @@ func (s *riskStore) stableSupplyEvents(ctx context.Context, asset, fromDay strin
 SELECT day, ts, asset, chain, tx_hash, log_index, kind, amount_raw, actor
 FROM stable_supply_events
 WHERE (? = '' OR ? = 'all' OR asset = ?) AND day >= ?
+ORDER BY ts DESC, tx_hash, log_index
+LIMIT ?`, asset, asset, asset, fromDay, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rs.Close()
+	out := []StableSupplyEvent{}
+	for rs.Next() {
+		var r StableSupplyEvent
+		if err := rs.Scan(&r.Day, &r.TS, &r.Asset, &r.Chain, &r.TxHash, &r.LogIndex, &r.Kind, &r.AmountRaw, &r.Actor); err != nil {
+			return nil, err
+		}
+		if v, ok := stableRawToNative6(r.AmountRaw); ok {
+			r.AmountNative = v
+		}
+		if info, ok := chains[r.Chain]; ok && info.TxURL != "" && r.TxHash != "" {
+			r.ExplorerURL = fmt.Sprintf(info.TxURL, r.TxHash)
+		}
+		out = append(out, r)
+	}
+	return out, rs.Err()
+}
+
+func (s *riskStore) stableWhaleSupplyEvents(ctx context.Context, asset, fromDay string, limit int) ([]StableSupplyEvent, error) {
+	if err := s.ensureStableSchema(ctx); err != nil {
+		return nil, err
+	}
+	if limit <= 0 {
+		limit = 100
+	}
+	rs, err := s.db.QueryContext(ctx, `
+SELECT day, ts, asset, chain, tx_hash, log_index, kind, amount_raw, actor
+FROM stable_supply_events
+WHERE (? = '' OR ? = 'all' OR asset = ?)
+  AND day >= ?
+  AND (
+    (asset = 'eurc' AND (LENGTH(TRIM(amount_raw)) > 14 OR (LENGTH(TRIM(amount_raw)) = 14 AND TRIM(amount_raw) >= '10000000000000')))
+    OR
+    (asset != 'eurc' AND (LENGTH(TRIM(amount_raw)) > 15 OR (LENGTH(TRIM(amount_raw)) = 15 AND TRIM(amount_raw) >= '100000000000000')))
+  )
 ORDER BY ts DESC, tx_hash, log_index
 LIMIT ?`, asset, asset, asset, fromDay, limit)
 	if err != nil {
