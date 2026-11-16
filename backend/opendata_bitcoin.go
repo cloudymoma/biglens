@@ -246,6 +246,7 @@ type BtcCoinageDay struct {
 	Date              string             `json:"date"`
 	SpentSats         int64              `json:"spent_sats"`
 	CDDSatDays        int64              `json:"cdd_sat_days"`
+	CDDSatDaysStr     string             `json:"cdd_sat_days_str,omitempty"`
 	CDDBTCDays        float64            `json:"cdd_btc_days"`
 	DormancyDays      float64            `json:"dormancy_days"`
 	Revived1ySats     int64              `json:"revived_1y_sats"`

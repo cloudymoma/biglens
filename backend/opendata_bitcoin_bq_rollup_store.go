@@ -46,6 +46,65 @@ WHERE height >= ? AND height <= ?`, minH, maxH)
 	return out, rows.Err()
 }
 
+// checkBtcBlocksRangeContiguous verifies via the primary-key index that every
+// integer height in [minH, maxH] exists in btc_blocks without loading historical
+// rows into memory, returning the first missing height if a hole is present.
+func (s *riskStore) checkBtcBlocksRangeContiguous(ctx context.Context, minH, maxH int64) (int64, bool, error) {
+	if maxH < minH {
+		return 0, true, nil
+	}
+	if err := s.ensureBtcBQSchema(ctx); err != nil {
+		return 0, false, err
+	}
+	var cnt int64
+	if err := s.db.QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM btc_blocks WHERE height >= ? AND height <= ?`,
+		minH, maxH,
+	).Scan(&cnt); err != nil {
+		return 0, false, err
+	}
+	if cnt == maxH-minH+1 {
+		return 0, true, nil
+	}
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT height FROM btc_blocks WHERE height >= ? AND height <= ? ORDER BY height`,
+		minH, maxH,
+	)
+	if err != nil {
+		return 0, false, err
+	}
+	defer rows.Close()
+	expect := minH
+	for rows.Next() {
+		var h int64
+		if err := rows.Scan(&h); err != nil {
+			return 0, false, err
+		}
+		if h > expect {
+			return expect, false, nil
+		}
+		expect = h + 1
+	}
+	if err := rows.Err(); err != nil {
+		return 0, false, err
+	}
+	return expect, false, nil
+}
+
+func (s *riskStore) maxBtcBlockHeight(ctx context.Context) (int64, bool, error) {
+	if err := s.ensureBtcBQSchema(ctx); err != nil {
+		return 0, false, err
+	}
+	var maxH sql.NullInt64
+	if err := s.db.QueryRowContext(ctx, `SELECT MAX(height) FROM btc_blocks`).Scan(&maxH); err != nil {
+		return 0, false, err
+	}
+	if !maxH.Valid {
+		return 0, false, nil
+	}
+	return maxH.Int64, true, nil
+}
+
 // applyBtcRollupBatch writes A2 block rows, A1+A2 derived daily rows, the
 // initial blocks_coverage_start marker, and the updated sync_state cursor in a
 // single SQLite transaction.

@@ -155,8 +155,10 @@ func (s *riskStore) loadBtcSpentMatrixByRange(ctx context.Context, fromSpendDay,
 }
 
 // pruneBtcCoinAge deletes btc_spent_by_age matrix rows older than the retention
-// horizon (end - retentionDays) AND no later than stateAsOf(). It never deletes
-// rows from btc_coinage_daily, btc_holder_daily, or btc_whale_revivals.
+// horizon (end - retentionDays) AND no later than stateAsOf(). When a UTXO
+// baseline is pending or stored without an applied utxo_state_as_of cursor,
+// matrix rows are never deleted so backward/forward handoff cannot lose spends.
+// It never deletes rows from btc_coinage_daily, btc_holder_daily, or btc_whale_revivals.
 func pruneBtcCoinAge(store *riskStore, retentionDays int, stateAsOf func() string) func(context.Context, civil.Date) error {
 	return func(ctx context.Context, end civil.Date) error {
 		if store == nil || store.db == nil || retentionDays <= 0 {
@@ -165,10 +167,21 @@ func pruneBtcCoinAge(store *riskStore, retentionDays int, stateAsOf func() strin
 		if err := store.ensureBtcBQSchema(ctx); err != nil {
 			return err
 		}
+		if _, hasPend, err := store.getBtcKV(ctx, btcBaselinePendingKey); err != nil {
+			return err
+		} else if hasPend {
+			return nil
+		}
 		horizon := end.AddDays(-retentionDays).String()
 		var asOf string
 		if stateAsOf != nil {
 			asOf = stateAsOf()
+		} else {
+			var err error
+			asOf, err = store.getBtcUTXOStateAsOf(ctx)
+			if err != nil {
+				return err
+			}
 		}
 		if asOf != "" {
 			_, err := store.db.ExecContext(ctx,
@@ -176,6 +189,11 @@ func pruneBtcCoinAge(store *riskStore, retentionDays int, stateAsOf func() strin
 				horizon, asOf,
 			)
 			return err
+		}
+		if _, hasBase, err := store.latestBtcBaselineGeneration(ctx); err != nil {
+			return err
+		} else if hasBase {
+			return nil
 		}
 		_, err := store.db.ExecContext(ctx,
 			`DELETE FROM btc_spent_by_age WHERE spend_day < ?`,

@@ -26,10 +26,10 @@ func btcRollupSQL() string {
   SELECT
     DATE(block_timestamp) AS d, is_coinbase, size, virtual_size, input_count, output_count, fee,
     (SELECT COUNTIF(i.type = 'witness_v1_taproot') FROM UNNEST(inputs) i) AS tr_in,
-    ARRAY(SELECT AS STRUCT o.type, o.value, DIV(LENGTH(o.script_hex), 2) AS script_bytes,
+    ARRAY(SELECT AS STRUCT IFNULL(o.type, '') AS type, o.value, DIV(LENGTH(o.script_hex), 2) AS script_bytes,
                            SUBSTR(o.script_hex, 1, 4) AS pfx
           FROM UNNEST(outputs) o) AS outs,
-    ARRAY(SELECT i.type FROM UNNEST(inputs) i) AS in_types,
+    IF(is_coinbase, ARRAY<STRING>[], ARRAY(SELECT IFNULL(i.type, 'other') FROM UNNEST(inputs) i)) AS in_types,
     ARRAY_CONCAT(ARRAY(SELECT a FROM UNNEST(inputs) i, UNNEST(i.addresses) a),
                  ARRAY(SELECT a FROM UNNEST(outputs) o, UNNEST(o.addresses) a)) AS addrs
   FROM ` + "`bigquery-public-data.crypto_bitcoin.transactions`" + `
@@ -41,6 +41,7 @@ func btcRollupSQL() string {
       WHEN is_coinbase THEN 'coinbase'
       WHEN EXISTS (SELECT 1 FROM UNNEST(outs) o WHERE o.type = 'nulldata' AND o.pfx = '6a5d') THEN 'runes'
       WHEN EXISTS (SELECT 1 FROM UNNEST(outs) o WHERE o.type = 'nulldata') THEN 'op_return'
+      WHEN input_count <= 0 THEN 'payment'
       WHEN tr_in = input_count AND 4 * (size - virtual_size) / 3 / input_count >= @inscription_wb_per_input THEN 'inscription_like'
       WHEN input_count >= 5 AND output_count = 1 THEN 'consolidation'
       WHEN output_count >= 10 THEN 'batch'
@@ -273,24 +274,59 @@ func (j *btcOnchainJob) Run(ctx context.Context, start, end civil.Date, maxBytes
 
 	var storedCov *int64
 	var existing map[int64]btcBlockRow
+	var validateCov *int64
 	if j.store != nil {
 		if cov, ok, cErr := j.store.getBtcBlocksCoverageStart(ctx); cErr != nil {
 			return dailyResult{}, a2Billed, cErr
 		} else if ok {
 			storedCov = &cov
+			validateCov = &cov
 		}
-		minH, maxH := btcBlockHeightBounds(a2Rows, storedCov)
-		if maxH >= minH {
-			existing, err = j.store.loadBtcBlocksRange(ctx, minH, maxH)
+		minA2, maxA2 := btcBlockHeightBounds(a2Rows, nil)
+		if maxA2 >= minA2 {
+			existing, err = j.store.loadBtcBlocksRange(ctx, minA2, maxA2)
 			if err != nil {
 				return dailyResult{}, a2Billed, err
+			}
+			if storedCov != nil && *storedCov < minA2 {
+				holeH, ok, cErr := j.store.checkBtcBlocksRangeContiguous(ctx, *storedCov, minA2-1)
+				if cErr != nil {
+					return dailyResult{}, a2Billed, cErr
+				}
+				if !ok {
+					return dailyResult{}, a2Billed, &suspiciousResultError{
+						msg: fmt.Sprintf("suspicious block contiguity_hole at height %d in [%d, %d]", holeH, *storedCov, maxA2),
+					}
+				}
+				minCopy := minA2
+				validateCov = &minCopy
+			}
+			if maxStored, ok, mErr := j.store.maxBtcBlockHeight(ctx); mErr != nil {
+				return dailyResult{}, a2Billed, mErr
+			} else if ok && maxStored > maxA2 {
+				holeH, cOK, cErr := j.store.checkBtcBlocksRangeContiguous(ctx, maxA2+1, maxStored)
+				if cErr != nil {
+					return dailyResult{}, a2Billed, cErr
+				}
+				if !cOK {
+					covFloor := minA2
+					if storedCov != nil && *storedCov < covFloor {
+						covFloor = *storedCov
+					}
+					return dailyResult{}, a2Billed, &suspiciousResultError{
+						msg: fmt.Sprintf("suspicious block contiguity_hole at height %d in [%d, %d]", holeH, covFloor, maxStored),
+					}
+				}
 			}
 		}
 	}
 
-	covStart, err := validateBtcBlocksA2(start, end, a2Rows, existing, storedCov)
+	covStart, err := validateBtcBlocksA2(start, end, a2Rows, existing, validateCov)
 	if err != nil {
 		return dailyResult{}, a2Billed, err
+	}
+	if storedCov != nil && *storedCov < covStart {
+		covStart = *storedCov
 	}
 
 	remCap := maxBytes - a2Billed

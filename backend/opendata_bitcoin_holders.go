@@ -575,13 +575,15 @@ func (m *btcHolderMaintenance) applyPendingBaseline(
 	_, hasInitMat := matrixByDay[initDayStr]
 	if !hasInitOC || (!hasInitMat && targetCursor < initDayStr) {
 		// Provisional snapshot at T0-1 so the UI has immediate data while keeping
-		// baseline_pending set until both rollup and coin-age cover T0-1.
+		// baseline_pending set until both rollup and coin-age cover T0-1. Do not
+		// write btc_utxo_state or utxo_state_as_of yet so cross-boundary spends
+		// cannot be skipped or pruned before full handoff.
 		uProv := initFromBaseline(baseMap, pend.AsOf, nil)
 		hm := holderMetrics(initDayStr, pend.Generation, uProv, closePrices, isDayPriceComplete(initDayStr, coveredThrough))
 		if bErr := checkBucketSigns(uProv, initDayStr); bErr != nil {
 			blockHolderDayMetrics(&hm, bErr.Error())
 		}
-		return m.store.applyHolderMaintenanceTx(ctx, &uProv, initDayStr, pend.Generation, false, []BtcHolderDay{hm}, coinageUpdates, m.now().UTC())
+		return m.store.applyHolderMaintenanceTx(ctx, nil, "", pend.Generation, false, []BtcHolderDay{hm}, coinageUpdates, m.now().UTC())
 	}
 
 	uInit := initFromBaseline(baseMap, pend.AsOf, matrixByDay[initDayStr])

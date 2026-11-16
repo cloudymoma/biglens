@@ -16,6 +16,7 @@ func TestBtcCoinAgeSQL(t *testing.T) {
 	for _, want := range []string{
 		"CAST(value AS INT64) AS sats",
 		"`hash` AS h",
+		"TIMESTAMP_ADD(TIMESTAMP(@end_date), INTERVAL 6 HOUR)",
 		"IN UNNEST(@bip30_txids)",
 		"IN UNNEST(@bip30_overwritten_times)",
 		"PARTITION BY spend_day ORDER BY sats_sum DESC",
@@ -268,5 +269,41 @@ func TestBtcCoinAgeDailyUpsertOnly(t *testing.T) {
 	}
 	if len(whales) != 2 {
 		t.Fatalf("expected both whale revivals to survive prune, got %+v", whales)
+	}
+}
+
+func TestBtcCoinAgePruneSkipsWhileBaselinePendingAndPreservesCDDStr(t *testing.T) {
+	ctx := context.Background()
+	store := newTestRiskStore(t)
+	now := time.Date(2026, 10, 17, 12, 0, 0, 0, time.UTC)
+
+	cm := coinageMetrics("2026-10-15", map[string]int64{"2010-10-15": 100_000_000_000_000}, nil, false)
+	if cm.CDDSatDaysStr == "" || cm.CDDSatDaysStr != fmt.Sprintf("%d", cm.CDDSatDays) {
+		t.Fatalf("CDDSatDaysStr = %q, want %d", cm.CDDSatDaysStr, cm.CDDSatDays)
+	}
+
+	batch := btcCoinAgePayload{
+		Matrix: []btcSpentMatrixRow{
+			{SpendDay: "2024-01-01", CreateDay: "2020-01-01", Sats: 500, Inputs: 1},
+		},
+		Days: []BtcCoinageDay{cm},
+	}
+	if err := store.applyBtcCoinAgeBatch(ctx, batch, "2024-01-01", "2026-10-15", now); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.setBtcKV(ctx, btcBaselinePendingKey, `{"generation":1,"as_of":"2026-10-15"}`); err != nil {
+		t.Fatal(err)
+	}
+
+	pruneFn := pruneBtcCoinAge(store, 30, nil)
+	if err := pruneFn(ctx, civil.Date{Year: 2026, Month: 10, Day: 16}); err != nil {
+		t.Fatal(err)
+	}
+	m, err := store.loadBtcSpentMatrixByRange(ctx, "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := m["2024-01-01"]; !ok {
+		t.Fatal("pruneBtcCoinAge deleted matrix row while baseline_pending was set")
 	}
 }

@@ -32,7 +32,7 @@ func btcUTXOBaselineSQL() string {
   SELECT transaction_hash AS h, index AS ix, CAST(value AS INT64) AS sats, DATE(block_timestamp) AS create_day
   FROM ` + "`bigquery-public-data.crypto_bitcoin.outputs`" + `
   WHERE block_timestamp > TIMESTAMP(@genesis_time) AND block_timestamp < TIMESTAMP(@end_date)
-    AND type != 'nulldata'
+    AND (type IS NULL OR type != 'nulldata')
     AND NOT (transaction_hash IN UNNEST(@bip30_txids) AND block_timestamp IN UNNEST(@bip30_overwritten_times))
 ), i AS (
   SELECT spent_transaction_hash AS h, spent_output_index AS ix
@@ -121,12 +121,16 @@ type btcBaselineRunner struct {
 
 	mu     sync.Mutex
 	tokens map[string]btcBaselineTokenEntry
+	runCtx context.Context
+	cancel context.CancelFunc
+	wg     sync.WaitGroup
 }
 
 func newBtcBaselineRunner(store *riskStore, settings btcSettings, src btcBaselineQuerySource, now func() time.Time) *btcBaselineRunner {
 	if now == nil {
 		now = time.Now
 	}
+	runCtx, cancel := context.WithCancel(context.Background())
 	return &btcBaselineRunner{
 		store:    store,
 		settings: settings,
@@ -135,7 +139,29 @@ func newBtcBaselineRunner(store *riskStore, settings btcSettings, src btcBaselin
 		now:      now,
 		timeout:  btcBaselineTimeout,
 		tokens:   make(map[string]btcBaselineTokenEntry),
+		runCtx:   runCtx,
+		cancel:   cancel,
 	}
+}
+
+func (r *btcBaselineRunner) Cancel() {
+	if r == nil {
+		return
+	}
+	r.mu.Lock()
+	cancel := r.cancel
+	r.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+}
+
+func (r *btcBaselineRunner) Shutdown() {
+	if r == nil {
+		return
+	}
+	r.Cancel()
+	r.wg.Wait()
 }
 
 func btcBaselineSizedCap(dryBytes int64) int64 {
@@ -162,7 +188,7 @@ func (r *btcBaselineRunner) resolveEndDate(ctx context.Context) (civil.Date, err
 			}
 		}
 	}
-	return civil.DateOf(r.now().UTC()), nil
+	return btcSettledEnd(r.now().UTC()), nil
 }
 
 func (r *btcBaselineRunner) checkPreconditions(ctx context.Context, force bool) error {
@@ -277,16 +303,25 @@ func (r *btcBaselineRunner) confirm(ctx context.Context, token string) error {
 	}
 	now := r.now().UTC()
 	r.mu.Lock()
+	if r.runCtx != nil && r.runCtx.Err() != nil {
+		r.mu.Unlock()
+		return fmt.Errorf("server shutting down")
+	}
 	entry, ok := r.tokens[token]
 	if ok {
 		delete(r.tokens, token)
 	}
+	runCtx := r.runCtx
 	r.mu.Unlock()
 	if !ok || !now.Before(entry.expiresAt) {
 		return errBtcBaselineBadToken
 	}
-	baseCtx := context.WithoutCancel(ctx)
-	resID, maxCap, timeout, err := r.reserveBaseline(baseCtx, entry.dryBytes, false)
+	if runCtx == nil {
+		runCtx = context.WithoutCancel(ctx)
+	}
+	sctx, scancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+	resID, maxCap, timeout, err := r.reserveBaseline(sctx, entry.dryBytes, false)
+	scancel()
 	if err != nil {
 		return err
 	}
@@ -295,8 +330,10 @@ func (r *btcBaselineRunner) confirm(ctx context.Context, token string) error {
 		wait = 2 * time.Second
 	}
 	done := make(chan error, 1)
+	r.wg.Add(1)
 	go func() {
-		_, runErr := r.runReserved(baseCtx, resID, entry.endDate, entry.dryBytes, maxCap, timeout)
+		defer r.wg.Done()
+		_, runErr := r.runReserved(runCtx, resID, entry.endDate, entry.dryBytes, maxCap, timeout)
 		done <- runErr
 	}()
 	select {
@@ -383,25 +420,29 @@ func (r *btcBaselineRunner) runReserved(baseCtx context.Context, resID string, e
 	rctx, cancel := context.WithTimeout(baseCtx, timeout)
 	defer cancel()
 	rctx = withSyncJobAttach(rctx, func(bqJobID string) {
-		_ = r.budget.attachJob(baseCtx, resID, bqJobID)
+		actx, acancel := context.WithTimeout(context.WithoutCancel(baseCtx), 10*time.Second)
+		defer acancel()
+		_ = r.budget.attachJob(actx, resID, bqJobID)
 	})
 
 	rows, billed, runErr := r.src.FetchBaseline(rctx, endDate, maxCap)
+	sctx, scancel := context.WithTimeout(context.WithoutCancel(baseCtx), 30*time.Second)
+	defer scancel()
 	if runErr != nil {
 		if (errors.Is(runErr, context.DeadlineExceeded) || errors.Is(runErr, context.Canceled)) && billed == 0 && dryBytes > 0 {
 			billed = dryBytes
 		}
-		_ = r.budget.settle(baseCtx, resID, billed)
+		_ = r.budget.settle(sctx, resID, billed)
 		return BtcBaselineStatus{}, runErr
 	}
 	if len(rows) == 0 {
-		_ = r.budget.settle(baseCtx, resID, billed)
+		_ = r.budget.settle(sctx, resID, billed)
 		return BtcBaselineStatus{}, suspiciousEmpty(endDate.String(), "utxo baseline rows")
 	}
 
-	st, err := r.store.commitBtcBaseline(baseCtx, r.budget, r.settings, resID, endDate.String(), rows, billed, r.now().UTC(), r.beforeCommit)
+	st, err := r.store.commitBtcBaseline(sctx, r.budget, r.settings, resID, endDate.String(), rows, billed, r.now().UTC(), r.beforeCommit)
 	if err != nil {
-		_ = r.budget.settle(baseCtx, resID, billed)
+		_ = r.budget.settle(sctx, resID, billed)
 		return BtcBaselineStatus{}, err
 	}
 	return st, nil

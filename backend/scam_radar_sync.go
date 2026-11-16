@@ -161,10 +161,17 @@ func syncAttachJob(ctx context.Context, bqJobID string) {
 }
 
 func safeEndForJob(ctx context.Context, job dailyJob, now time.Time, start civil.Date) (civil.Date, bool, error) {
+	return safeEndForJobWithDelay(ctx, job, now, start, stablecoinFinality)
+}
+
+func safeEndForJobWithDelay(ctx context.Context, job dailyJob, now time.Time, start civil.Date, settleDelay time.Duration) (civil.Date, bool, error) {
+	if settleDelay <= 0 {
+		settleDelay = stablecoinFinality
+	}
 	now = now.UTC()
 	today := civil.DateOf(now)
 	cand := today
-	if now.Before(dayStart(today).Add(stablecoinFinality)) {
+	if now.Before(dayStart(today).Add(settleDelay)) {
 		cand = today.AddDays(-1)
 	}
 	if ok, err := job.Ready(ctx, cand); err != nil || ok {
@@ -213,6 +220,7 @@ type dailyBQSyncer struct {
 	maxWindowDays    int
 	chunkCatchUp     bool
 	minWindowDays    int
+	settleDelay      time.Duration
 	timeout          time.Duration
 	prune            func(ctx context.Context, today civil.Date) error
 	budget           syncBudget
@@ -338,7 +346,18 @@ func (s *dailyBQSyncer) syncWithOpts(ctx context.Context, opts dailySyncOpts) (s
 	}
 	now := s.now().UTC()
 	if !opts.ignoreBackoff && now.Before(s.retryAfter) {
-		return stablecoinRun{}, false
+		if s.stopFlags != nil && s.unbilledFailures == 0 {
+			if recs, fErr := s.stopFlags.failures(ctx, sourceID); fErr == nil && len(recs) == 0 {
+				s.retryAfter = time.Time{}
+			}
+		}
+		if now.Before(s.retryAfter) {
+			return stablecoinRun{}, false
+		}
+	}
+	settleDelay := s.settleDelay
+	if settleDelay <= 0 {
+		settleDelay = stablecoinFinality
 	}
 	today := civil.DateOf(now)
 	start, newFrom, err := s.startDate(st, today)
@@ -346,7 +365,7 @@ func (s *dailyBQSyncer) syncWithOpts(ctx context.Context, opts dailySyncOpts) (s
 		return stablecoinRun{errCode: "bad_state"}, true
 	}
 	if newFrom == "" {
-		if !start.Before(today) || (!start.Before(today.AddDays(-1)) && now.Before(dayStart(today).Add(stablecoinFinality))) {
+		if !start.Before(today) || (!start.Before(today.AddDays(-1)) && now.Before(dayStart(today).Add(settleDelay))) {
 			return stablecoinRun{}, false
 		}
 		if !opts.ignoreMinWindow && s.minWindowDays > 1 && today.DaysSince(start) < s.minWindowDays {
@@ -354,7 +373,7 @@ func (s *dailyBQSyncer) syncWithOpts(ctx context.Context, opts dailySyncOpts) (s
 		}
 	}
 
-	candEnd, ok, err := safeEndForJob(ctx, s.job, now, start)
+	candEnd, ok, err := safeEndForJobWithDelay(ctx, s.job, now, start, settleDelay)
 	if err != nil {
 		slog.Warn(tag+" bigquery ready", "source", sourceID, "error", err)
 		s.applyUnbilledBackoff(now)

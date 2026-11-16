@@ -456,6 +456,10 @@ func TestBtcBQEstimateWaitsForSixHourSlack(t *testing.T) {
 	if _, dry, _ := rollup.calls(); dry != 0 {
 		t.Errorf("dry-run calls with nothing to do = %d, want 0", dry)
 	}
+	runner.runScheduled(ctx, btcOnchainJobID)
+	if ready, dry, fetch := rollup.calls(); ready != 0 || dry != 0 || fetch != 0 {
+		t.Fatalf("scheduled tick at 03:00 UTC before settle delay: ready=%d dry=%d fetch=%d, want 0, 0, 0", ready, dry, fetch)
+	}
 	if got := btcNextNewDayAt(clock); got != "2026-10-19T06:30:00Z" {
 		t.Errorf("btcNextNewDayAt(03:00) = %q, want 2026-10-19T06:30:00Z", got)
 	}

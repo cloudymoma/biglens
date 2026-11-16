@@ -699,7 +699,20 @@ func TestBitcoinBaselineEndpoint(t *testing.T) {
 		req := httptest.NewRequest(http.MethodPost, "/api/opendata/bitcoin/onchain/baseline", strings.NewReader(body))
 		req.RemoteAddr = "127.0.0.1:12345"
 		req.Host = "localhost:1983"
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("X-BigLens-Action", "bitcoin-bq")
 		return req
+	}
+
+	// Bare POST without X-BigLens-Action returns 400.
+	bareReq := httptest.NewRequest(http.MethodPost, "/api/opendata/bitcoin/onchain/baseline", strings.NewReader(`{"action":"dry_run"}`))
+	bareReq.RemoteAddr = "127.0.0.1:12345"
+	bareReq.Host = "localhost:1983"
+	bareReq.Header.Set("Content-Type", "application/json")
+	bareRec := httptest.NewRecorder()
+	h.BitcoinBaseline(bareRec, bareReq)
+	if bareRec.Code != http.StatusBadRequest {
+		t.Fatalf("POST baseline without X-BigLens-Action = %d, want 400", bareRec.Code)
 	}
 
 	// Dry run mints a token.

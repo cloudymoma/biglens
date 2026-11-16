@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"net/http"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 )
@@ -405,11 +406,14 @@ func (h *APIHandler) BitcoinBaseline(w http.ResponseWriter, r *http.Request) {
 	s := h.btc
 	if r.Method == http.MethodGet {
 		if s.read != nil {
-			if st, err := s.read.baselineStatus(r.Context()); err == nil {
-				st.CMSplyCurBTC = s.latestCMSplyCurBTC()
-				writeJSON(w, st)
+			st, err := s.read.baselineStatus(r.Context())
+			if err != nil {
+				writeError(w, "baseline status unavailable", http.StatusServiceUnavailable)
 				return
 			}
+			st.CMSplyCurBTC = s.latestCMSplyCurBTC()
+			writeJSON(w, st)
+			return
 		}
 		writeJSON(w, BtcBaselineStatus{
 			AllowUI:         s.settings.BaselineAllowUI,
@@ -433,6 +437,11 @@ func (h *APIHandler) BitcoinBaseline(w http.ResponseWriter, r *http.Request) {
 	}
 	if !s.settings.Jobs || s.starter == nil {
 		writeError(w, "Bitcoin BigQuery jobs are disabled", http.StatusForbidden)
+		return
+	}
+	ct := strings.ToLower(strings.TrimSpace(strings.Split(r.Header.Get("Content-Type"), ";")[0]))
+	if ct != "application/json" || r.Header.Get(btcBQActionHeader) != btcBQActionValue {
+		writeError(w, "missing required Content-Type: application/json or X-BigLens-Action: bitcoin-bq header", http.StatusBadRequest)
 		return
 	}
 	var req struct {
@@ -647,10 +656,20 @@ func (h *APIHandler) BitcoinOnchain(w http.ResponseWriter, r *http.Request) {
 
 	if s.read != nil {
 		ctx := r.Context()
+		var dbErr error
 		if st, err := s.jobStatus(ctx, btcOnchainJobID); err == nil {
 			status = st
+		} else {
+			dbErr = err
 		}
-		if loaded, err := s.read.onchainDays(ctx, from, to); err == nil && len(loaded) > 0 {
+		loaded, err := s.read.onchainDays(ctx, from, to)
+		if err != nil {
+			dbErr = err
+		}
+		if dbErr != nil {
+			bqSrc.Status = "error"
+			bqSrc.Error = "unavailable"
+		} else if len(loaded) > 0 {
 			rows = loaded
 			bqSrc.Status = "ok"
 			bqSrc.AsOf = loaded[len(loaded)-1].Date
@@ -683,12 +702,14 @@ func (h *APIHandler) BitcoinHolders(w http.ResponseWriter, r *http.Request) {
 
 	days := parseBtcDaysParam(r, 90)
 	switch days {
-	case 30, 90, 365:
+	case 30, 90, 180, 365:
 	default:
 		if days < 60 {
 			days = 30
-		} else if days <= 180 {
+		} else if days <= 135 {
 			days = 90
+		} else if days <= 270 {
+			days = 180
 		} else {
 			days = 365
 		}
@@ -794,35 +815,53 @@ func (h *APIHandler) BitcoinOnchainHolders(w http.ResponseWriter, r *http.Reques
 
 	if s.read != nil {
 		ctx := r.Context()
+		var dbErr error
 		if st, err := s.jobStatus(ctx, btcCoinageJobID); err == nil {
 			coinageStatus = st
+		} else {
+			dbErr = err
 		}
 		if st, err := s.jobStatus(ctx, btcOnchainJobID); err == nil {
 			onchainStatus = st
+		} else {
+			dbErr = err
 		}
 		if bs, err := s.read.baselineStatus(ctx); err == nil {
 			bs.CMSplyCurBTC = s.latestCMSplyCurBTC()
 			baseline = bs
+		} else {
+			dbErr = err
 		}
 		if he, err := s.read.holderEngineStatus(ctx); err == nil {
 			holderEngine = he
+		} else {
+			dbErr = err
 		}
-		if cd, err := s.read.coinageDays(ctx, from, to); err == nil && len(cd) > 0 {
+		if cd, err := s.read.coinageDays(ctx, from, to); err != nil {
+			dbErr = err
+		} else if len(cd) > 0 {
 			coinage = cd
 			bqSrc.Status = "ok"
 			bqSrc.AsOf = cd[len(cd)-1].Date
 		}
-		if hd, err := s.read.holderDays(ctx, from, to); err == nil && len(hd) > 0 {
+		if hd, err := s.read.holderDays(ctx, from, to); err != nil {
+			dbErr = err
+		} else if len(hd) > 0 {
 			holders = hd
 			bqSrc.Status = "ok"
 			if bqSrc.AsOf == "" || hd[len(hd)-1].Date > bqSrc.AsOf {
 				bqSrc.AsOf = hd[len(hd)-1].Date
 			}
 		}
-		if wr, err := s.read.whaleRevivals(ctx, from, to); err == nil && len(wr) > 0 {
+		if wr, err := s.read.whaleRevivals(ctx, from, to); err != nil {
+			dbErr = err
+		} else if len(wr) > 0 {
 			whales = wr
 		}
-		if bqSrc.Status != "ok" {
+		if dbErr != nil {
+			bqSrc.Status = "error"
+			bqSrc.Error = "unavailable"
+		} else if bqSrc.Status != "ok" {
 			if coinageStatus.SyncedThrough != "" {
 				bqSrc.Status = "ok"
 				bqSrc.AsOf = coinageStatus.SyncedThrough

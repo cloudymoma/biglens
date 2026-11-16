@@ -341,8 +341,13 @@ func main() {
 		defer close(shutdownDone)
 		<-ctx.Done()
 		stop()
-		if api.btc != nil && api.btc.bqRunner != nil {
-			api.btc.bqRunner.Cancel()
+		if api.btc != nil {
+			if api.btc.bqRunner != nil {
+				api.btc.bqRunner.Cancel()
+			}
+			if br, ok := api.btc.starter.(*btcBaselineRunner); ok && br != nil {
+				br.Cancel()
+			}
 		}
 		if api.stable != nil && api.stable.bqRunner != nil {
 			api.stable.bqRunner.Cancel()
@@ -356,8 +361,13 @@ func main() {
 		log.Fatalf("listen: %s\n", err)
 	}
 	<-shutdownDone
-	if api.btc != nil && api.btc.bqRunner != nil {
-		api.btc.bqRunner.Shutdown()
+	if api.btc != nil {
+		if api.btc.bqRunner != nil {
+			api.btc.bqRunner.Shutdown()
+		}
+		if br, ok := api.btc.starter.(*btcBaselineRunner); ok && br != nil {
+			br.Shutdown()
+		}
 	}
 	if api.stable != nil && api.stable.bqRunner != nil {
 		api.stable.bqRunner.Shutdown()

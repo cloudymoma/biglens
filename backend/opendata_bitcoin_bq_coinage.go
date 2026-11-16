@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"slices"
+	"strconv"
 	"time"
 
 	"cloud.google.com/go/bigquery"
@@ -89,7 +90,7 @@ func btcCoinAgeSQL() string {
 ), created AS (
   SELECT ` + "`hash`" + ` AS h, DATE(block_timestamp) AS create_day
   FROM ` + "`bigquery-public-data.crypto_bitcoin.transactions`" + `
-  WHERE block_timestamp < TIMESTAMP(@end_date)
+  WHERE block_timestamp < TIMESTAMP_ADD(TIMESTAMP(@end_date), INTERVAL 6 HOUR)
     AND NOT (` + "`hash`" + ` IN UNNEST(@bip30_txids) AND block_timestamp IN UNNEST(@bip30_overwritten_times))
 ), j AS (
   SELECT s.spend_tx, s.spent_at, s.spend_day, s.sats, c.create_day
@@ -469,6 +470,7 @@ func coinageMetrics(spendDay string, spent map[string]int64, prices map[string]f
 		Date:              spendDay,
 		SpentSats:         totalSpent,
 		CDDSatDays:        cddSatDays,
+		CDDSatDaysStr:     strconv.FormatInt(cddSatDays, 10),
 		CDDBTCDays:        float64(cddSatDays) / 1e8,
 		DormancyDays:      dormancy,
 		Revived1ySats:     revived1y,

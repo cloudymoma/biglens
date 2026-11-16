@@ -186,6 +186,7 @@ func newBtcBQRunner(settings btcSettings, store *riskStore, rollupSrc btcRollupQ
 		dryRunSizedCap: true,
 		maxWindowDays:  31,
 		chunkCatchUp:   true,
+		settleDelay:    btcSettleDelay,
 		timeout:        10 * time.Minute,
 		prune:          func(context.Context, civil.Date) error { return nil },
 		budget:         budget,
@@ -193,10 +194,6 @@ func newBtcBQRunner(settings btcSettings, store *riskStore, rollupSrc btcRollupQ
 		stopFlags:      flags,
 	}
 	retentionDays := settings.CoinAgeInitialDays + 30
-	stateAsOf := func() string {
-		v, _ := store.getBtcUTXOStateAsOf(context.Background())
-		return v
-	}
 	coinAgeSyncer := &dailyBQSyncer{
 		store: store,
 		job: &btcCoinAgeJob{
@@ -214,8 +211,9 @@ func newBtcBQRunner(settings btcSettings, store *riskStore, rollupSrc btcRollupQ
 		dryRunSizedCap: true,
 		maxWindowDays:  731,
 		minWindowDays:  settings.CadenceDays,
+		settleDelay:    btcSettleDelay,
 		timeout:        30 * time.Minute,
-		prune:          pruneBtcCoinAge(store, retentionDays, stateAsOf),
+		prune:          pruneBtcCoinAge(store, retentionDays, nil),
 		budget:         budget,
 		failurePolicy:  btcJobFailurePolicy(btcCoinageJobID),
 		stopFlags:      flags,

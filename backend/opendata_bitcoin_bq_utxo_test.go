@@ -42,7 +42,7 @@ func TestBtcUTXOBaselineSQL(t *testing.T) {
 		"CAST(value AS INT64) AS sats",
 		"TIMESTAMP(@genesis_time)",
 		"TIMESTAMP(@end_date)",
-		"type != 'nulldata'",
+		"(type IS NULL OR type != 'nulldata')",
 		"IN UNNEST(@bip30_txids)",
 		"IN UNNEST(@bip30_overwritten_times)",
 	} {
@@ -427,4 +427,54 @@ func TestBtcBaselineConfirmAsyncReturnsWhileBuilding(t *testing.T) {
 	}
 	stFinal, _ := readStore.baselineStatus(ctx)
 	t.Fatalf("baseline did not finish background commit in time: %+v", stFinal)
+}
+
+func TestBtcBaselineResolveEndDateSettleSlackAndShutdown(t *testing.T) {
+	ctx := context.Background()
+	store := newTestRiskStore(t)
+	s := (BitcoinConfig{}).settings()
+	s.Jobs = true
+	s.BaselineAllowUI = true
+
+	// At 03:00 UTC before 06:30 UTC settle delay, cold-start resolveEndDate must return yesterday (2026-10-16).
+	now := time.Date(2026, 10, 17, 3, 0, 0, 0, time.UTC)
+	started := make(chan struct{})
+	src := &fakeBaselineSource{
+		dryBytes: 100 << 30,
+		billed:   100 << 30,
+		rows:     []btcUTXOBaselineRow{{CreateDay: "2020-01-01", Sats: 100_000_000, UTXOs: 1}},
+		onFetch: func() {
+			close(started)
+			<-ctx.Done()
+		},
+	}
+	runner := newBtcBaselineRunner(store, s, src, func() time.Time { return now })
+	runner.confirmWait = 20 * time.Millisecond
+
+	plan, err := runner.dryRun(ctx)
+	if err != nil {
+		t.Fatalf("dryRun: %v", err)
+	}
+	if plan.AsOf != "2026-10-16" {
+		t.Fatalf("plan.AsOf at 03:00 UTC = %q, want 2026-10-16", plan.AsOf)
+	}
+
+	// Override onFetch to block on runner.runCtx cancellation during Shutdown().
+	src.onFetch = func() {
+		close(started)
+		<-runner.runCtx.Done()
+	}
+	if err := runner.confirm(ctx, plan.Token); err != nil {
+		t.Fatalf("confirm: %v", err)
+	}
+	<-started
+	runner.Shutdown()
+
+	bSt, err := runner.budget.status(ctx, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bSt.ReservedBytes != 0 || bSt.SettledBytes != 100<<30 {
+		t.Fatalf("budget after Shutdown() = %+v, want reserved=0 settled=100 GiB", bSt)
+	}
 }

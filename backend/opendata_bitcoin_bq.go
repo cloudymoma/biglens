@@ -848,13 +848,21 @@ func (r *btcReadStoreImpl) baselineStatus(ctx context.Context) (BtcBaselineStatu
 	if err := r.store.ensureBtcBQSchema(ctx); err != nil {
 		return out, err
 	}
-	if lastAt, ok, _ := r.store.getBtcKV(ctx, "last_baseline_at"); ok && lastAt != "" {
+	lastAt, ok, err := r.store.getBtcKV(ctx, "last_baseline_at")
+	if err != nil {
+		return out, err
+	}
+	if ok && lastAt != "" {
 		out.LastBaselineAt = lastAt
 		if t, err := time.Parse(time.RFC3339, lastAt); err == nil {
 			out.NextAllowedAt = t.Add(r.settings.BaselineMinInterval).UTC().Format(time.RFC3339)
 		}
 	}
-	if pendRaw, ok, _ := r.store.getBtcKV(ctx, "baseline_pending"); ok && pendRaw != "" {
+	pendRaw, ok, err := r.store.getBtcKV(ctx, "baseline_pending")
+	if err != nil {
+		return out, err
+	}
+	if ok && pendRaw != "" {
 		out.Pending = true
 	}
 	var activeRes int64
@@ -862,11 +870,17 @@ func (r *btcReadStoreImpl) baselineStatus(ctx context.Context) (BtcBaselineStatu
 	if err := r.store.db.QueryRowContext(ctx,
 		`SELECT COUNT(*) FROM btc_reservations WHERE job = ? AND (expires_at > ? OR bq_job_id != '')`,
 		btcBaselineJobID, nowStr,
-	).Scan(&activeRes); err == nil && activeRes > 0 {
+	).Scan(&activeRes); err != nil {
+		return out, err
+	} else if activeRes > 0 {
 		out.Building = true
 		out.Pending = true
 	}
-	if metaRaw, ok, _ := r.store.getBtcKV(ctx, "baseline_meta"); ok && metaRaw != "" {
+	metaRaw, ok, err := r.store.getBtcKV(ctx, "baseline_meta")
+	if err != nil {
+		return out, err
+	}
+	if ok && metaRaw != "" {
 		var saved BtcBaselineStatus
 		if json.Unmarshal([]byte(metaRaw), &saved) == nil {
 			out.Available = saved.Available
@@ -886,7 +900,9 @@ func (r *btcReadStoreImpl) baselineStatus(ctx context.Context) (BtcBaselineStatu
 	var sats sql.NullInt64
 	if err := r.store.db.QueryRowContext(ctx,
 		`SELECT MAX(generation), COALESCE(SUM(sats), 0) FROM btc_utxo_baseline WHERE generation = (SELECT MAX(generation) FROM btc_utxo_baseline)`,
-	).Scan(&gen, &sats); err == nil && gen.Valid && gen.Int64 > 0 {
+	).Scan(&gen, &sats); err != nil {
+		return out, err
+	} else if gen.Valid && gen.Int64 > 0 {
 		out.Available = true
 		out.Generation = gen.Int64
 		out.BaselineSats = sats.Int64
