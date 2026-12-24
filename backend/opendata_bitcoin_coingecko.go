@@ -15,7 +15,7 @@ var (
 	btcCGGlobalURL      = "https://api.coingecko.com/api/v3/global"
 	btcCGBitcoinURL     = "https://api.coingecko.com/api/v3/coins/bitcoin?localization=false&tickers=false&market_data=true&community_data=false&developer_data=false"
 	btcCGTickersBaseURL = "https://api.coingecko.com/api/v3/coins/bitcoin/tickers"
-	btcCGDerivativesURL = "https://api.coingecko.com/api/v3/derivatives"
+	btcCGDerivativesURL = "https://api.coingecko.com/api/v3/derivatives?per_page=250"
 )
 
 const (
@@ -69,11 +69,11 @@ func btcCGAcquire(ctx context.Context, now time.Time) string {
 	}
 }
 
-func btcCGRelease(code string, now time.Time) {
+func btcCGRelease(code string, _ time.Time) {
 	<-btcCGSem
 	if code == "rate_limited" {
 		btcCGRateMu.Lock()
-		btcCGRateLimitUntil = now.Add(btcCG429Backoff)
+		btcCGRateLimitUntil = time.Now().UTC().Add(btcCG429Backoff)
 		btcCGRateMu.Unlock()
 	}
 }
@@ -149,6 +149,7 @@ func fetchCGTreasuries(ctx context.Context) (*BtcTreasuriesSummary, string) {
 	sort.Slice(companies, func(i, j int) bool {
 		return companies[i].TotalHoldingsBTC > companies[j].TotalHoldingsBTC
 	})
+	totalCompanies := len(companies)
 	if len(companies) > btcMaxTreasuryCompanies {
 		companies = companies[:btcMaxTreasuryCompanies]
 	}
@@ -156,6 +157,7 @@ func fetchCGTreasuries(ctx context.Context) (*BtcTreasuriesSummary, string) {
 		TotalHoldingsBTC:      raw.TotalHoldings,
 		TotalValueUSD:         raw.TotalValueUSD,
 		MarketCapDominancePct: raw.MarketCapDominance,
+		TotalCompanies:        totalCompanies,
 		Companies:             companies,
 	}, ""
 }
@@ -449,6 +451,7 @@ func fetchCGDerivativesBTC(ctx context.Context, now time.Time) (*BtcCGDerivative
 		volUSD            float64
 		oiUSD             float64
 		markPx            float64
+		markPxPriority    int
 		funding8hPct      *float64
 		fundingOIWeight   float64
 	}
@@ -501,10 +504,18 @@ func fetchCGDerivativesBTC(ctx context.Context, now time.Time) (*BtcCGDerivative
 		}
 		acc.volUSD += volUSD
 		acc.oiUSD += oiUSD
-		if px, ok := parseBtcFloat(tk.Price); ok && px > 0 && acc.markPx <= 0 {
-			acc.markPx = px
-		} else if tk.Index != nil && *tk.Index > 0 && acc.markPx <= 0 {
+		if tk.Index != nil && *tk.Index > 0 && acc.markPxPriority < 3 {
 			acc.markPx = *tk.Index
+			acc.markPxPriority = 3
+		} else if px, ok := parseBtcFloat(tk.Price); ok && px > 0 {
+			prio := 1
+			if strings.EqualFold(tk.ContractType, "perpetual") {
+				prio = 2
+			}
+			if prio > acc.markPxPriority {
+				acc.markPx = px
+				acc.markPxPriority = prio
+			}
 		}
 		if verified8h && strings.EqualFold(tk.ContractType, "perpetual") && tk.FundingRate != nil {
 			// CoinGecko /derivatives reports funding_rate in percentage points per 8h interval on verified venues.

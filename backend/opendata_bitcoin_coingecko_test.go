@@ -432,3 +432,55 @@ func TestCFTCBitcoinLive2026Payload(t *testing.T) {
 		t.Errorf("len(LatestByMarket) = %d, want 4 BTC contracts (got %+v)", len(got.LatestByMarket), got.LatestByMarket)
 	}
 }
+
+func TestFetchCGDerivativesUsesPerPage250AndPrefersIndexPrice(t *testing.T) {
+	var gotPerPage string
+	hits := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits++
+		gotPerPage = r.URL.Query().Get("per_page")
+		_, _ = w.Write([]byte(`[
+			{"market":"Bybit (Futures)","symbol":"BTC-25DEC26","index_id":"BTC","price":"65000","index":60000.0,"contract_type":"futures","open_interest":100000000,"volume_24h":50000000},
+			{"market":"Bybit (Futures)","symbol":"BTCUSDT","index_id":"BTC","price":"60000","index":60000.0,"contract_type":"perpetual","funding_rate":0.005,"open_interest":200000000,"volume_24h":300000000}
+		]`))
+	}))
+	defer srv.Close()
+	resetBtcCGRateLimitForTest()
+	orig := btcCGDerivativesURL
+	btcCGDerivativesURL = srv.URL + "/derivatives?per_page=250"
+	defer func() { btcCGDerivativesURL = orig }()
+
+	got, code := fetchCGDerivativesBTC(context.Background(), time.Date(2026, 11, 24, 0, 0, 0, 0, time.UTC))
+	if code != "" || got == nil {
+		t.Fatalf("code=%q got=%+v", code, got)
+	}
+	if hits != 1 || gotPerPage != "250" {
+		t.Fatalf("hits=%d per_page=%q, want 1 and 250 (single call, no multi-page 429 risk)", hits, gotPerPage)
+	}
+	bybit := got.FallbackVenues["bybit"]
+	if bybit.OIBTC == nil || math.Abs(*bybit.OIBTC-5000) > 1e-6 {
+		t.Fatalf("bybit OIBTC = %v, want 5000", bybit.OIBTC)
+	}
+}
+
+func TestFetchCGTreasuriesTracksTotalCompanies(t *testing.T) {
+	orig := btcCGTreasuriesURL
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.ServeFile(w, r, "testdata/bitcoin/coingecko_treasuries.json")
+	}))
+	defer srv.Close()
+	resetBtcCGRateLimitForTest()
+	btcCGTreasuriesURL = srv.URL
+	defer func() { btcCGTreasuriesURL = orig }()
+
+	got, code := fetchCGTreasuries(context.Background())
+	if code != "" || got == nil {
+		t.Fatalf("code=%q", code)
+	}
+	if len(got.Companies) != 20 {
+		t.Fatalf("len(Companies) = %d, want 20", len(got.Companies))
+	}
+	if got.TotalCompanies != 25 {
+		t.Fatalf("TotalCompanies = %d, want 25 (all positive-holding companies in fixture)", got.TotalCompanies)
+	}
+}
