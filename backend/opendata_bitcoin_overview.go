@@ -642,62 +642,27 @@ func (h *APIHandler) BitcoinOverview(w http.ResponseWriter, r *http.Request) {
 	}
 	consSignal := consolidationSignal(economy, blocksToClear)
 
-	// Extract 7d exchange net flow & latest exchange balance from cached Coin Metrics rows.
-	var (
-		cmRows               []BtcCMMetricRow
-		exchangeNetFlow7dUSD *float64
-		exchangeNetFlow7dBTC *float64
-		exchangeFlowFlash    bool
-		exchangeBalanceBTC   *float64
-		exchangeBalancePct   *float64
-	)
-	if v, _, ok := s.lastGood.Get(btcValuationCMKey); ok {
-		cmRows, _ = v.([]BtcCMMetricRow)
-	} else if v, _, ok := s.lastGood.Get(btcHoldersCMKey); ok {
-		cmRows, _ = v.([]BtcCMMetricRow)
-	}
-	if len(cmRows) > 0 {
-		flows := cmRowsToExchangeFlows(cmRows, 30, now)
-		if len(flows) > 0 {
-			last := flows[len(flows)-1]
-			exchangeFlowFlash = last.Provisional
-			if last.SupplyExBTC != nil {
-				exchangeBalanceBTC = last.SupplyExBTC
+	// Extract 7d exchange net flow & latest exchange balance from the fresher cached Coin Metrics snapshot.
+	var cmRows []BtcCMMetricRow
+	var cmAsOf string
+	for _, key := range []string{btcHoldersCMKey, btcValuationCMKey} {
+		if v, asOf, ok := s.lastGood.Get(key); ok {
+			if rows, okR := v.([]BtcCMMetricRow); okR && len(rows) > 0 && (len(cmRows) == 0 || asOf > cmAsOf) {
+				cmRows = rows
+				cmAsOf = asOf
 			}
-			if last.ExchangeSharePct != nil {
-				exchangeBalancePct = last.ExchangeSharePct
-			}
-		}
-		cutoff7d := now.AddDate(0, 0, -7).Format("2006-01-02")
-		var sumUSD, sumBTC float64
-		var cntUSD, cntBTC int
-		for _, r := range cmRows {
-			if r.Date <= cutoff7d {
-				continue
-			}
-			if r.NetFlowExUSD != nil {
-				sumUSD += *r.NetFlowExUSD
-				cntUSD++
-				if r.PriceUSD != nil && *r.PriceUSD > 0 {
-					sumBTC += *r.NetFlowExUSD / *r.PriceUSD
-					cntBTC++
-				}
-			}
-		}
-		if cntUSD > 0 {
-			exchangeNetFlow7dUSD = &sumUSD
-		}
-		if cntBTC > 0 {
-			exchangeNetFlow7dBTC = &sumBTC
 		}
 	}
+	exStats := computeOverviewExchangeStats(cmRows, now)
+	exchangeNetFlow7dUSD := exStats.net7dUSD
+	exchangeNetFlow7dBTC := exStats.net7dBTC
+	exchangeFlowFlash := exStats.flash
+	exchangeBalanceBTC := exStats.balanceBTC
+	exchangeBalancePct := exStats.balancePct
 
-	// Dominance from CoinGecko /global (or fallback to treasuries response).
-	var dominancePct *float64
-	if g, ok := globalVal.(*BtcCGGlobal); ok && g != nil && g.BTCDominancePct > 0 {
-		d := g.BTCDominancePct
-		dominancePct = &d
-	}
+	// Dominance comes strictly from CoinGecko /global; never substitute corporate treasury % of 21M.
+	g, _ := globalVal.(*BtcCGGlobal)
+	dominancePct := resolveOverviewDominancePct(g)
 	var treasuriesBTC, treasuriesPct *float64
 	var treasuriesCompanies int
 	if tr, ok := treasuriesVal.(*BtcTreasuriesSummary); ok && tr != nil {
@@ -707,10 +672,9 @@ func (h *APIHandler) BitcoinOverview(w http.ResponseWriter, r *http.Request) {
 			pct := tb / 21_000_000.0 * 100.0
 			treasuriesPct = &pct
 		}
-		treasuriesCompanies = len(tr.Companies)
-		if dominancePct == nil && tr.MarketCapDominancePct > 0 {
-			d := tr.MarketCapDominancePct
-			dominancePct = &d
+		treasuriesCompanies = tr.TotalCompanies
+		if treasuriesCompanies <= 0 {
+			treasuriesCompanies = len(tr.Companies)
 		}
 	}
 
@@ -987,4 +951,72 @@ func (h *APIHandler) BitcoinOverview(w http.ResponseWriter, r *http.Request) {
 		Verification: verification,
 		Sources:      sources,
 	})
+}
+
+type btcOverviewExchangeStats struct {
+	net7dUSD   *float64
+	net7dBTC   *float64
+	flash      bool
+	balanceBTC *float64
+	balancePct *float64
+}
+
+func computeOverviewExchangeStats(cmRows []BtcCMMetricRow, now time.Time) btcOverviewExchangeStats {
+	var out btcOverviewExchangeStats
+	if len(cmRows) == 0 {
+		return out
+	}
+	flows := cmRowsToExchangeFlows(cmRows, 30, now)
+	if len(flows) > 0 {
+		out.flash = flows[len(flows)-1].Provisional
+		for i := len(flows) - 1; i >= 0; i-- {
+			if out.balanceBTC == nil && flows[i].SupplyExBTC != nil {
+				out.balanceBTC = flows[i].SupplyExBTC
+			}
+			if out.balancePct == nil && flows[i].ExchangeSharePct != nil {
+				out.balancePct = flows[i].ExchangeSharePct
+			}
+			if out.balanceBTC != nil && out.balancePct != nil {
+				break
+			}
+		}
+	}
+	// Sum the latest 7 valid daily rows within the trailing 14 calendar days so Overview
+	// matches HoldersTab's 7-day rolling window regardless of CoinMetrics T-1 close lag.
+	minDate := now.UTC().AddDate(0, 0, -14).Format("2006-01-02")
+	var valid []BtcCMMetricRow
+	for _, r := range cmRows {
+		if r.Date < minDate || r.NetFlowExUSD == nil {
+			continue
+		}
+		valid = append(valid, r)
+	}
+	if len(valid) > 7 {
+		valid = valid[len(valid)-7:]
+	}
+	var sumUSD, sumBTC float64
+	var cntUSD, cntBTC int
+	for _, r := range valid {
+		sumUSD += *r.NetFlowExUSD
+		cntUSD++
+		if r.PriceUSD != nil && *r.PriceUSD > 0 {
+			sumBTC += *r.NetFlowExUSD / *r.PriceUSD
+			cntBTC++
+		}
+	}
+	if cntUSD > 0 {
+		out.net7dUSD = &sumUSD
+	}
+	if cntBTC > 0 {
+		out.net7dBTC = &sumBTC
+	}
+	return out
+}
+
+func resolveOverviewDominancePct(global *BtcCGGlobal) *float64 {
+	if global == nil || global.BTCDominancePct <= 0 {
+		return nil
+	}
+	d := global.BTCDominancePct
+	return &d
 }

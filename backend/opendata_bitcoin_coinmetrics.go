@@ -117,10 +117,7 @@ func fetchCMAssetMetrics(ctx context.Context, startDate string) ([]BtcCMMetricRo
 	for page := 0; page < btcCoinMetricsMaxPages && nextURL != ""; page++ {
 		var resp cmRawAssetResponse
 		if code := btcGetJSON(ctx, nextURL, btcDefaultMaxBody, &resp); code != "" {
-			if page == 0 {
-				return nil, code
-			}
-			break
+			return nil, code
 		}
 		for _, r := range resp.Data {
 			if len(r.Time) < 10 {

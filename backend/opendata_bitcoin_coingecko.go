@@ -100,6 +100,7 @@ type BtcTreasuriesSummary struct {
 	TotalHoldingsBTC      float64              `json:"total_holdings_btc"`
 	TotalValueUSD         float64              `json:"total_value_usd"`
 	MarketCapDominancePct float64              `json:"market_cap_dominance_pct"`
+	TotalCompanies        int                  `json:"total_companies,omitempty"`
 	Companies             []BtcTreasuryCompany `json:"companies"`
 }
 

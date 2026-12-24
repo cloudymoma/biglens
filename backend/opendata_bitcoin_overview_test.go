@@ -534,3 +534,40 @@ func TestBtcRegimeFeeMarketUnavailableWhenMempoolMissing(t *testing.T) {
 		t.Fatalf("fee_market state when EconomySatVB=0 = %q, want unavailable", feeSig.State)
 	}
 }
+
+func TestComputeOverviewExchangeStatsExact7DaysAndShareFallback(t *testing.T) {
+	now := time.Date(2026, 11, 24, 2, 30, 0, 0, time.UTC)
+	rows := []BtcCMMetricRow{
+		{Date: "2026-11-16", NetFlowExUSD: btcFloatPtr(999), PriceUSD: btcFloatPtr(60000)},
+		{Date: "2026-11-17", NetFlowExUSD: btcFloatPtr(-100), PriceUSD: btcFloatPtr(60000)},
+		{Date: "2026-11-18", NetFlowExUSD: btcFloatPtr(-100), PriceUSD: btcFloatPtr(60000)},
+		{Date: "2026-11-19", NetFlowExUSD: btcFloatPtr(-100), PriceUSD: btcFloatPtr(60000)},
+		{Date: "2026-11-20", NetFlowExUSD: btcFloatPtr(-100), PriceUSD: btcFloatPtr(60000)},
+		{Date: "2026-11-21", NetFlowExUSD: btcFloatPtr(-100), PriceUSD: btcFloatPtr(60000)},
+		{Date: "2026-11-22", NetFlowExUSD: btcFloatPtr(-100), PriceUSD: btcFloatPtr(60000), SplyExNtv: btcFloatPtr(2700000), ExchangeSharePct: btcFloatPtr(13.42)},
+		{Date: "2026-11-23", NetFlowExUSD: btcFloatPtr(-100), PriceUSD: btcFloatPtr(60000), SplyExNtv: btcFloatPtr(2708000), ExchangeSharePct: nil},
+	}
+	got := computeOverviewExchangeStats(rows, now)
+	if got.net7dUSD == nil || math.Abs(*got.net7dUSD-(-700)) > 1e-6 {
+		t.Fatalf("net7dUSD = %v, want -700 (exact 7 days Nov 17..23)", got.net7dUSD)
+	}
+	if got.balanceBTC == nil || math.Abs(*got.balanceBTC-2708000) > 1e-6 {
+		t.Fatalf("balanceBTC = %v, want 2708000", got.balanceBTC)
+	}
+	if got.balancePct == nil || math.Abs(*got.balancePct-13.42) > 1e-6 {
+		t.Fatalf("balancePct = %v, want 13.42 fallback from 2026-11-22", got.balancePct)
+	}
+}
+
+func TestResolveOverviewDominancePctNeverUsesTreasuryShare(t *testing.T) {
+	if dom := resolveOverviewDominancePct(nil); dom != nil {
+		t.Fatalf("nil global: got %v, want nil", *dom)
+	}
+	if dom := resolveOverviewDominancePct(&BtcCGGlobal{BTCDominancePct: 0}); dom != nil {
+		t.Fatalf("zero global dominance: got %v, want nil", *dom)
+	}
+	dom := resolveOverviewDominancePct(&BtcCGGlobal{BTCDominancePct: 57.89})
+	if dom == nil || math.Abs(*dom-57.89) > 1e-6 {
+		t.Fatalf("valid global dominance: got %v, want 57.89", dom)
+	}
+}

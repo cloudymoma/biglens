@@ -201,3 +201,23 @@ func TestBitcoinHolders(t *testing.T) {
 		}
 	}
 }
+
+func TestFetchCMAssetMetricsFailsOnPage2Error(t *testing.T) {
+	var srv *httptest.Server
+	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("page") == "2" {
+			w.WriteHeader(http.StatusBadGateway)
+			return
+		}
+		_, _ = w.Write([]byte(`{"data":[{"asset":"btc","time":"2026-11-20T00:00:00Z","PriceUSD":"60000"}],"next_page_url":"` + srv.URL + `?page=2"}`))
+	}))
+	defer srv.Close()
+	orig := btcCoinMetricsBaseURL
+	btcCoinMetricsBaseURL = srv.URL
+	defer func() { btcCoinMetricsBaseURL = orig }()
+
+	rows, code := fetchCMAssetMetrics(context.Background(), "2026-11-20")
+	if code == "" || len(rows) != 0 {
+		t.Fatalf("expected error on page 2 failure, got code=%q rows=%d", code, len(rows))
+	}
+}
