@@ -42,7 +42,7 @@ func (s *riskStore) hasBtcMarketDaily(ctx context.Context, day string) (bool, er
 	}
 	var existing string
 	err := s.db.QueryRowContext(ctx,
-		`SELECT day FROM btc_market_daily WHERE day = ? AND payload NOT LIKE '%"total_oi_usd":null%'`,
+		`SELECT day FROM btc_market_daily WHERE day = ? AND payload NOT LIKE '%"total_oi_usd":null%' AND payload NOT LIKE '%"rv30":null%'`,
 		day,
 	).Scan(&existing)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -71,7 +71,7 @@ VALUES (?, ?, ?)
 ON CONFLICT(day) DO UPDATE SET
   payload = excluded.payload,
   captured_at = excluded.captured_at
-WHERE btc_market_daily.payload LIKE '%"total_oi_usd":null%'`,
+WHERE btc_market_daily.payload LIKE '%"total_oi_usd":null%' OR btc_market_daily.payload LIKE '%"rv30":null%'`,
 		pt.Date, string(b), capturedAt.UTC().Format(time.RFC3339))
 	if err != nil {
 		return false, err

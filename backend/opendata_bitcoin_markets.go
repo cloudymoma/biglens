@@ -775,7 +775,20 @@ func (ms *btcMarketSnapshotter) syncOnce(ctx context.Context) {
 		return
 	}
 
+	if ms.api.btc.prices != nil {
+		ms.api.btc.prices.touch()
+		ms.api.btc.prices.syncOnce(ctx)
+	}
 	data := ms.api.buildMarketsData(ctx)
+	rv30 := data.RV30
+	vrp := data.VRP
+	if ms.api.btc.prices != nil {
+		yesterday := now.AddDate(0, 0, -1).Format("2006-01-02")
+		if cov := ms.api.btc.prices.priceCoverage(); cov.Latest < yesterday {
+			rv30 = nil
+			vrp = nil
+		}
+	}
 	pt := BtcMarketDailyPoint{
 		Date:                 day,
 		MajorDerivSpot:       data.Ratios.MajorDerivSpot,
@@ -786,8 +799,8 @@ func (ms *btcMarketSnapshotter) syncOnce(ctx context.Context) {
 		USRegulatedSharePct:  data.USRegulatedSharePct,
 		FundingOIWeightedAPR: data.FundingOIWeightedAPR,
 		DVOL:                 data.DVOLLatest,
-		RV30:                 data.RV30,
-		VRP:                  data.VRP,
+		RV30:                 rv30,
+		VRP:                  vrp,
 	}
 	if pt.TotalOIUSD == nil && pt.MajorDerivSpot == nil && pt.DVOL == nil && pt.RV30 == nil {
 		return

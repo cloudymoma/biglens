@@ -495,10 +495,22 @@ func TestBtcMarketDailySnapshot(t *testing.T) {
 
 	h := newTestBitcoinHandler(t)
 	h.btc.store = store
+	seed := []btcPriceDay{{Day: "2010-08-18", Close: 0.07, Source: "blockchain_com"}}
+	for i := 35; i >= 1; i-- {
+		d := time.Date(2026, 10, 17, 0, 0, 0, 0, time.UTC).AddDate(0, 0, -i).Format("2006-01-02")
+		px := 75000.0 + float64(35-i)*100.0
+		if i%2 == 0 {
+			px += 300.0
+		}
+		seed = append(seed, btcPriceDay{Day: d, Close: px, Source: "coinbase"})
+	}
+	h.btc.prices.putRows(context.Background(), seed)
+	h.btc.prices.lastSync = time.Now()
 
 	// 1. Before 00:30 UTC -> no snapshot written.
 	curNow := time.Date(2026, 10, 17, 0, 15, 0, 0, time.UTC)
 	h.btc.now = func() time.Time { return curNow }
+	h.btc.prices.now = func() time.Time { return curNow }
 	snap := newBtcMarketSnapshotter(h, store, func() time.Time { return curNow })
 	snap.syncOnce(context.Background())
 
@@ -698,7 +710,7 @@ func TestMarketsDeribitDVOLAndVRP(t *testing.T) {
 	h.btc.now = func() time.Time { return now }
 
 	// Seed 40 days of BTC prices so 30d realized volatility (RV30) is populated.
-	var priceSeed []btcPriceDay
+	priceSeed := []btcPriceDay{{Day: "2010-08-18", Close: 0.07, Source: "blockchain_com"}}
 	for i := 40; i >= 0; i-- {
 		d := now.AddDate(0, 0, -i).Format("2006-01-02")
 		closePx := 75_000.0 + float64(40-i)*150.0
@@ -711,6 +723,7 @@ func TestMarketsDeribitDVOLAndVRP(t *testing.T) {
 			Source: "coinbase",
 		})
 	}
+	h.btc.prices.now = func() time.Time { return now }
 	h.btc.prices.putRows(context.Background(), priceSeed)
 	h.btc.prices.lastSync = time.Now()
 
@@ -819,5 +832,58 @@ func TestCFTCBitcoinRejectsEmptyPositionFields(t *testing.T) {
 	got, code := fetchCFTCBitcoin(context.Background(), 52)
 	if code != "bad_response" || got != nil {
 		t.Fatalf("expected bad_response on missing position fields, got code=%q got=%+v", code, got)
+	}
+}
+
+func TestBtcMarketDailySnapshotSyncsUntouchedPricesBeforeCapture(t *testing.T) {
+	_ = startMarketsTestUpstream(t)
+	store := openTestRiskStore(t)
+
+	cbSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		base := time.Date(2026, 9, 12, 0, 0, 0, 0, time.UTC)
+		var candles [][]float64
+		for i := 0; i <= 34; i++ {
+			d := base.AddDate(0, 0, i)
+			px := 75000.0 + float64(i)*120.0
+			if i%2 == 0 {
+				px += 500.0
+			}
+			candles = append(candles, []float64{float64(d.Unix()), px - 100, px + 100, px, px, 1000})
+		}
+		_ = json.NewEncoder(w).Encode(candles)
+	}))
+	defer cbSrv.Close()
+
+	now := time.Date(2026, 10, 17, 1, 0, 0, 0, time.UTC)
+	h := newTestBitcoinHandler(t)
+	h.btc.store = store
+	h.btc.now = func() time.Time { return now }
+	_ = store.upsertBtcPrices(context.Background(), []btcPriceDay{
+		{Day: "2010-08-18", Close: 0.07, Source: "blockchain_com"},
+		{Day: "2026-09-11", Close: 74900, Source: "coinbase"},
+	}, now)
+	settings := BitcoinConfig{}.settings()
+	settings.Providers["blockchain_com"] = false
+	settings.Providers["coinmetrics"] = false
+	settings.Providers["kraken"] = false
+	ps := newBtcPriceSyncer(store, settings, func() time.Time { return now })
+	ps.coinbaseCandlesURL = cbSrv.URL
+	h.btc.prices = ps
+
+	snap := newBtcMarketSnapshotter(h, store, func() time.Time { return now })
+	snap.syncOnce(context.Background())
+
+	rows, err := store.loadBtcMarketDaily(context.Background(), 30)
+	if err != nil || len(rows) != 1 {
+		t.Fatalf("rows=%+v err=%v", rows, err)
+	}
+	if rows[0].RV30 == nil || *rows[0].RV30 <= 0 {
+		t.Fatalf("expected fresh non-nil RV30 after untouched-restart snapshot, got %+v", rows[0])
+	}
+	if rows[0].VRP == nil {
+		t.Fatalf("expected non-nil VRP, got %+v", rows[0])
+	}
+	if cov := ps.priceCoverage(); cov.Latest != "2026-10-16" {
+		t.Fatalf("price coverage latest = %q, want 2026-10-16", cov.Latest)
 	}
 }
