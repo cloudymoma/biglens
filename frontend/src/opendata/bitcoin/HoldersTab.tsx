@@ -86,6 +86,17 @@ export default function HoldersTab({
   const holdersData = holdersPoll.data;
   const flows = holdersData?.flows ?? [];
   const latestFlow = flows.length > 0 ? flows[flows.length - 1] : null;
+  let latestSupplyEx: number | null = null;
+  let latestSharePct: number | null = null;
+  for (let i = flows.length - 1; i >= 0; i--) {
+    if (latestSupplyEx == null && flows[i].supply_ex_btc != null) {
+      latestSupplyEx = flows[i].supply_ex_btc;
+    }
+    if (latestSharePct == null && flows[i].exchange_share_pct != null) {
+      latestSharePct = flows[i].exchange_share_pct;
+    }
+    if (latestSupplyEx != null && latestSharePct != null) break;
+  }
   const recentValidFlows = flows.slice(-7).filter(r => r.net_flow_usd != null);
   const net7dUSD =
     recentValidFlows.length > 0
@@ -159,7 +170,7 @@ export default function HoldersTab({
   };
 
   // Public API chart: Exchange Inflow / Outflow / Net Flow & Exchange BTC Balance
-  const flowDates = flows.map(f => f.date.slice(5));
+  const flowDates = flows.map(f => (days >= 365 ? f.date : f.date.slice(5)));
   const exchangeFlowOption = {
     tooltip: { ...CHART_TOOLTIP, trigger: 'axis' },
     legend: {
@@ -221,7 +232,7 @@ export default function HoldersTab({
   };
 
   // BigQuery charts: Coin-age metrics
-  const caDates = coinageRows.map(r => r.date.slice(5));
+  const caDates = coinageRows.map(r => (days >= 365 ? r.date : r.date.slice(5)));
   const cddDormancyOption = {
     tooltip: { ...CHART_TOOLTIP, trigger: 'axis' },
     legend: {
@@ -384,8 +395,9 @@ export default function HoldersTab({
     ],
   };
 
-  // Holder state charts (requires baseline)
-  const hDates = holderRows.map(r => r.date.slice(5));
+  // Holder state charts (requires baseline; exclude blocked rows from chart series)
+  const validHolderRows = holderRows.filter(r => !r.blocked);
+  const hDates = validHolderRows.map(r => (days >= 365 ? r.date : r.date.slice(5)));
   const hodlWavesOption = {
     tooltip: { ...CHART_TOOLTIP, trigger: 'axis' },
     legend: {
@@ -410,7 +422,7 @@ export default function HoldersTab({
       areaStyle: { opacity: 0.5 },
       showSymbol: false,
       itemStyle: { color: b.color },
-      data: holderRows.map(r => Number((r.hodl_waves_pct?.[b.key] ?? 0).toFixed(2))),
+      data: validHolderRows.map(r => Number((r.hodl_waves_pct?.[b.key] ?? 0).toFixed(2))),
     })),
   };
 
@@ -438,7 +450,7 @@ export default function HoldersTab({
         showSymbol: false,
         itemStyle: { color: '#38bdf8' },
         lineStyle: { width: 2 },
-        data: holderRows.map(r => Number(satsToBTC(r.lth_supply_sats).toFixed(0))),
+        data: validHolderRows.map(r => Number(satsToBTC(r.lth_supply_sats).toFixed(0))),
       },
       {
         name: 'STH Supply (< 155d)',
@@ -446,7 +458,7 @@ export default function HoldersTab({
         showSymbol: false,
         itemStyle: { color: '#f59e0b' },
         lineStyle: { width: 2 },
-        data: holderRows.map(r => Number(satsToBTC(r.sth_supply_sats).toFixed(0))),
+        data: validHolderRows.map(r => Number(satsToBTC(r.sth_supply_sats).toFixed(0))),
       },
     ],
   };
@@ -475,14 +487,14 @@ export default function HoldersTab({
         showSymbol: false,
         itemStyle: { color: '#f59e0b' },
         lineStyle: { width: 2 },
-        data: holderRows.map(r => (r.realized_price_usd != null ? Number(r.realized_price_usd.toFixed(2)) : null)),
+        data: validHolderRows.map(r => (r.realized_price_usd != null ? Number(r.realized_price_usd.toFixed(2)) : null)),
       },
       {
         name: 'STH Realized Price',
         type: 'line',
         showSymbol: false,
         itemStyle: { color: '#fb7185' },
-        data: holderRows.map(r =>
+        data: validHolderRows.map(r =>
           r.sth_realized_price_usd != null ? Number(r.sth_realized_price_usd.toFixed(2)) : null,
         ),
       },
@@ -491,7 +503,7 @@ export default function HoldersTab({
         type: 'line',
         showSymbol: false,
         itemStyle: { color: '#38bdf8' },
-        data: holderRows.map(r =>
+        data: validHolderRows.map(r =>
           r.lth_realized_price_usd != null ? Number(r.lth_realized_price_usd.toFixed(2)) : null,
         ),
       },
@@ -533,7 +545,7 @@ export default function HoldersTab({
         showSymbol: false,
         itemStyle: { color: '#f59e0b' },
         lineStyle: { width: 2 },
-        data: holderRows.map(r => (r.mvrv != null ? Number(r.mvrv.toFixed(3)) : null)),
+        data: validHolderRows.map(r => (r.mvrv != null ? Number(r.mvrv.toFixed(3)) : null)),
       },
       {
         name: 'Supply in Profit (%)',
@@ -541,7 +553,7 @@ export default function HoldersTab({
         yAxisIndex: 1,
         showSymbol: false,
         itemStyle: { color: '#34d399' },
-        data: holderRows.map(r =>
+        data: validHolderRows.map(r =>
           r.supply_in_profit_pct != null ? Number(r.supply_in_profit_pct.toFixed(2)) : null,
         ),
       },
@@ -638,10 +650,16 @@ export default function HoldersTab({
           </div>
           <div
             className={`mt-1.5 font-mono text-lg font-semibold ${
-              (latestFlow?.net_flow_usd ?? 0) < 0 ? 'text-emerald-400' : 'text-rose-400'
+              latestFlow?.net_flow_usd == null
+                ? 'text-zinc-400'
+                : latestFlow.net_flow_usd < 0
+                  ? 'text-emerald-400'
+                  : 'text-rose-400'
             }`}
           >
-            {latestFlow?.net_flow_usd != null ? fmtUSD(latestFlow.net_flow_usd) : '—'}
+            {latestFlow?.net_flow_usd != null
+              ? `${latestFlow.net_flow_usd > 0 ? '+' : ''}${fmtUSD(latestFlow.net_flow_usd)}`
+              : '—'}
           </div>
           <div className="mt-1 text-[11px] text-zinc-500">
             {latestFlow ? `As of ${latestFlow.date} (negative = net outflow)` : 'Coin Metrics FlowInExUSD − FlowOutExUSD'}
@@ -655,7 +673,7 @@ export default function HoldersTab({
               net7dUSD == null ? 'text-zinc-400' : net7dUSD < 0 ? 'text-emerald-400' : 'text-rose-400'
             }`}
           >
-            {net7dUSD != null ? fmtUSD(net7dUSD) : '—'}
+            {net7dUSD != null ? `${net7dUSD > 0 ? '+' : ''}${fmtUSD(net7dUSD)}` : '—'}
           </div>
           <div className="mt-1 text-[11px] text-zinc-500">Rolling 7-day net USD flow</div>
         </div>
@@ -663,10 +681,10 @@ export default function HoldersTab({
         <div className="rounded-xl border border-zinc-800/80 bg-zinc-900/50 p-4">
           <div className="text-xs text-zinc-400">Exchange BTC Balance</div>
           <div className="mt-1.5 font-mono text-lg font-semibold text-zinc-100">
-            {latestFlow?.supply_ex_btc != null ? fmtBTC(latestFlow.supply_ex_btc, 0) : '—'}
+            {latestSupplyEx != null ? fmtBTC(latestSupplyEx, 0) : '—'}
           </div>
           <div className="mt-1 text-[11px] text-zinc-500">
-            Share of supply: {fmtPct(latestFlow?.exchange_share_pct, 2)}
+            Share of supply: {fmtPct(latestSharePct, 2)}
           </div>
         </div>
 
@@ -680,7 +698,7 @@ export default function HoldersTab({
           </div>
           <div className="mt-1 text-[11px] text-zinc-500">
             {treasuries
-              ? `${fmtUSD(treasuries.total_value_usd)} · ${fmtPct(treasuries.market_cap_dominance_pct, 2)} dominance`
+              ? `${fmtUSD(treasuries.total_value_usd)} · ${fmtPct(treasuries.market_cap_dominance_pct, 2)} of 21M max supply (${treasuries.total_companies ?? treasuries.companies.length} companies)`
               : 'Top 20 public companies (CoinGecko)'}
           </div>
         </div>
@@ -693,7 +711,7 @@ export default function HoldersTab({
               <span>Exchange Flows &amp; Tracked Balance</span>
               <HelpTip label="Coin Metrics exchange flows">
                 Coin Metrics Community exchange flow estimates (FlowInExUSD, FlowOutExUSD) and tracked exchange supply
-                (SplyExNtv). Flash rows for the latest UTC day are marked Provisional.
+                (SplyExNtv). Flash-status rows from Coin Metrics Community are marked Provisional.
               </HelpTip>
             </span>
           }
@@ -816,7 +834,9 @@ export default function HoldersTab({
           {coinageStatus && (
             <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-zinc-800/80 bg-zinc-900/50 px-3.5 py-2 text-xs text-zinc-300">
               <div className="flex flex-wrap items-center gap-2">
-                <span className="text-zinc-400">Coin-Age Sync (`btc_coinage`):</span>
+                <span className="text-zinc-400">
+                  Coin-Age Sync (<code className="font-mono text-zinc-300">btc_coinage</code>):
+                </span>
                 <span className="rounded bg-zinc-800 px-1.5 py-0.5 font-mono text-[11px] text-zinc-200">
                   {coinageStatus.state}
                 </span>
@@ -1143,7 +1163,7 @@ export default function HoldersTab({
                     </button>
                   </span>
                 }
-                note="Top 20 oldest/largest dormant UTXO spends per UTC day"
+                note="Top 20 largest dormant UTXO spends (≥ 1Y old) per UTC day"
               >
                 {whales.length === 0 ? (
                   <EmptyState text="No dormant whale revivals (≥ 10 BTC, ≥ 1Y old) in the selected window." />
@@ -1232,9 +1252,9 @@ export default function HoldersTab({
                 <div className="rounded-xl border border-zinc-800/80 bg-zinc-900/50 p-4">
                   <div className="text-xs text-zinc-400">LTH / STH Realized Price</div>
                   <div className="mt-1.5 font-mono text-lg font-semibold text-zinc-100">
-                    {latestHolder?.lth_realized_price_usd != null
-                      ? `${fmtUSD(latestHolder.lth_realized_price_usd, 0)} / ${fmtUSD(
-                          latestHolder.sth_realized_price_usd,
+                    {latestHolder?.lth_realized_price_usd != null || latestHolder?.sth_realized_price_usd != null
+                      ? `${fmtUSD(latestHolder?.lth_realized_price_usd, 0)} / ${fmtUSD(
+                          latestHolder?.sth_realized_price_usd,
                           0,
                         )}`
                       : 'Blocked'}

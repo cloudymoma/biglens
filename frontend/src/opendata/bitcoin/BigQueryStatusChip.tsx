@@ -23,7 +23,6 @@ export default function BigQueryStatusChip({
     stoppedStatus ??
     retryingStatus ??
     bigquery.statuses?.[job] ??
-    bigquery.statuses?.rollup ??
     allStatuses[0];
   const state = runningStatus ? 'running' : (status?.state ?? (bigquery.jobs ? 'cold_start' : 'off'));
   const stoppedJobs =

@@ -415,8 +415,11 @@ export default function OverviewTab({ active = true, bqControl, bigquery, refres
               <div className="text-[10px] text-zinc-500">
                 {conc.pool_nakamoto.denominator > 0 ? (
                   <>
-                    n={fmtInt(conc.pool_nakamoto.denominator)} {conc.pool_nakamoto.unit || 'blocks'} ·{' '}
-                    {conc.pool_nakamoto.coverage_pct.toFixed(1)}% attributed (Unknown excl.)
+                    {conc.pool_hhi.denominator > 0 && conc.pool_hhi.denominator !== conc.pool_nakamoto.denominator
+                      ? `Nakamoto n=${fmtInt(conc.pool_nakamoto.denominator)} · HHI n=${fmtInt(conc.pool_hhi.denominator)}`
+                      : `n=${fmtInt(conc.pool_nakamoto.denominator)}`}{' '}
+                    {conc.pool_nakamoto.unit || 'blocks'} · {conc.pool_nakamoto.coverage_pct.toFixed(1)}% attributed
+                    (Unknown excl.)
                   </>
                 ) : (
                   'Pool attribution unavailable'

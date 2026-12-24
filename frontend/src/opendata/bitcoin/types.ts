@@ -300,6 +300,7 @@ export interface BtcTreasuriesSummary {
   total_holdings_btc: number;
   total_value_usd: number;
   market_cap_dominance_pct: number;
+  total_companies?: number;
   companies: BtcTreasuryCompany[];
 }
 
@@ -564,6 +565,7 @@ export interface BtcValuationLatest {
   mayer: number | null;
   mayer_pctl_since_2011: number | null;
   cm_mvrv: number | null;
+  cm_mvrv_date?: string;
   cm_mvrv_pctl_since_2011: number | null;
   biglens_mvrv?: number | null;
   mvrv_delta_pct?: number | null;
@@ -576,6 +578,7 @@ export interface BtcValuationLatest {
   halving_cycle_day?: number | null;
   fear_greed_value?: number | null;
   fear_greed_class?: string;
+  fear_greed_date?: string;
 }
 
 export interface BtcValuationData {
@@ -728,6 +731,7 @@ export interface BtcNodes {
   country_nakamoto: BtcConcentrationMetric;
   asn_hhi: BtcConcentrationMetric;
   unresolved: number;
+  asn_unresolved?: number;
   attribution: string;
 }
 

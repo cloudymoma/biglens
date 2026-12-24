@@ -596,7 +596,7 @@ export default function ValuationTab({
             ? `Realized prices gated: ${latest.realized_price_blocked}`
             : showBQ && latest?.realized_price_usd
               ? `Realized ${fmtUSD(latest.realized_price_usd)} · STH ${fmtUSD(latest.sth_realized_price_usd)} · LTH ${fmtUSD(latest.lth_realized_price_usd)}`
-              : 'Log10 USD · 200WMA dots colored by 4-week % change'
+              : 'Log10 USD · BTC close dots colored by 200WMA 4-week % change'
         }
       >
         {priceTrendOpt ? (

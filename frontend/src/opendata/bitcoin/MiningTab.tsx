@@ -231,7 +231,7 @@ export default function MiningTab({ active = true, bqControl, bigquery, refreshT
       {/* Headline KPIs (§5.7) */}
       <div className="grid grid-cols-2 gap-3 lg:grid-cols-6">
         <MetricCard
-          label="Hashrate (7d)"
+          label="Hashrate (3d)"
           value={
             data.current_hashrate_ehs != null
               ? `${fmtNum(data.current_hashrate_ehs)} EH/s`
@@ -329,7 +329,7 @@ export default function MiningTab({ active = true, bqControl, bigquery, refreshT
             <span className="inline-flex items-center gap-1.5">
               <span>Network Hashrate &amp; Hash Ribbons (SMA30 / SMA60)</span>
               <HelpTip label="Hash Ribbons">
-                Daily estimated hashrate (EH/s) with 30-day and 60-day simple moving averages. SMA30 &lt; SMA60 indicates miner capitulation; a cross back above SMA60 marks recovery (§10.2).
+                Daily estimated hashrate (EH/s) with 30-day and 60-day simple moving averages. SMA30 &lt; SMA60 indicates miner capitulation; a cross back above SMA60 marks recovery.
               </HelpTip>
             </span>
           }
@@ -411,7 +411,7 @@ export default function MiningTab({ active = true, bqControl, bigquery, refreshT
             <span className="inline-flex items-center gap-1.5">
               <span>Hashprice History (USD &amp; BTC per PH/s/day)</span>
               <HelpTip label="Hashprice">
-                Daily miner revenue per PH/s/day: reward_per_block × 86,400 × 10¹⁵ / (difficulty × 2³²) × price (§10.2).
+                Daily miner revenue per PH/s/day: reward_per_block × 86,400 × 10¹⁵ / (difficulty × 2³²) × price.
               </HelpTip>
             </span>
           }
@@ -478,7 +478,7 @@ export default function MiningTab({ active = true, bqControl, bigquery, refreshT
           <span className="inline-flex items-center gap-1.5">
             <span>Mining Pools &amp; Block Production Concentration (1w)</span>
             <HelpTip label="Pool Concentration">
-              Block attribution over the trailing 1-week window. Pool Nakamoto is the minimum number of pools exceeding 50% of blocks (Unknown excluded); HHI is Σ(share%²) with Unknown in the denominator only (§10.2).
+              Block attribution over the trailing 1-week window. Pool Nakamoto is the minimum number of pools exceeding 50% of blocks (Unknown excluded); HHI is Σ(share%²) with Unknown in the denominator only.
             </HelpTip>
           </span>
         }
@@ -542,7 +542,7 @@ export default function MiningTab({ active = true, bqControl, bigquery, refreshT
           <span className="inline-flex items-center gap-1.5">
             <span>Reachable Node Distribution &amp; Hosting Topology</span>
             <HelpTip label="Node Distribution">
-              Reachable listening nodes from Bitnodes (refreshed ≤ 4×/day and persisted in SQLite), joined locally against monthly DB-IP Lite country and ASN ranges over clearnet (IPv4 + IPv6) nodes (§5.7, §10.2).
+              Reachable listening nodes from Bitnodes (refreshed ≤ 4×/day and persisted in SQLite), joined locally against monthly DB-IP Lite country and ASN ranges over clearnet (IPv4 + IPv6) nodes.
             </HelpTip>
           </span>
         }
@@ -633,7 +633,7 @@ export default function MiningTab({ active = true, bqControl, bigquery, refreshT
 
               <div className="rounded-lg border border-zinc-800/60 bg-zinc-950/40 p-3">
                 <div className="mb-2 text-xs font-medium text-zinc-300">
-                  Bitcoin Core Major Versions
+                  Bitcoin Core Major Versions (% of Core nodes)
                 </div>
                 <div className="space-y-2 pt-1">
                   {(data.nodes.core_versions ?? []).slice(0, 6).map(v => (
@@ -737,7 +737,7 @@ export default function MiningTab({ active = true, bqControl, bigquery, refreshT
             <span className="inline-flex items-center gap-2">
               <span>On-Chain Block Header &amp; Issuance Verification (BigQuery A2)</span>
               <HelpTip label="On-Chain Mining Verification">
-                Implied hashrate = avg_difficulty × 2³² × blocks / 86,400 from BigQuery block headers, compared against mempool.space daily estimates, plus claimed coinbase vs scheduled subsidy (§7.2, §10.3).
+                Implied hashrate = avg_difficulty × 2³² × blocks / 86,400 / 10¹⁸ from BigQuery block headers, compared against mempool.space daily estimates, plus claimed coinbase vs scheduled subsidy.
               </HelpTip>
               <button
                 type="button"
@@ -917,16 +917,29 @@ export default function MiningTab({ active = true, bqControl, bigquery, refreshT
                       </td>
                       <td
                         className="py-2 text-right font-mono"
-                        style={{ color: profitable ? '#22c55e' : '#ef4444' }}
+                        style={{
+                          color:
+                            effectivePrice > 0 && nowBtcPerPH > 0
+                              ? profitable
+                                ? '#22c55e'
+                                : '#ef4444'
+                              : '#71717a',
+                        }}
                       >
                         {effectivePrice > 0 && nowBtcPerPH > 0 ? `$${be.toFixed(3)}/kWh` : '—'}
                       </td>
                       <td className="py-2 text-right font-mono text-zinc-200">
-                        {validCost ? `$${fmtNum(cost)}` : '—'}
+                        {validCost ? `$${Math.round(cost).toLocaleString('en-US')}` : '—'}
                       </td>
                       <td
                         className="py-2 text-right font-mono"
-                        style={{ color: Number.isFinite(margin) && margin >= 0 ? '#22c55e' : '#ef4444' }}
+                        style={{
+                          color: !Number.isFinite(margin)
+                            ? '#71717a'
+                            : margin >= 0
+                              ? '#22c55e'
+                              : '#ef4444',
+                        }}
                       >
                         {Number.isFinite(margin)
                           ? `${margin >= 0 ? '+' : ''}${margin.toFixed(1)}%`

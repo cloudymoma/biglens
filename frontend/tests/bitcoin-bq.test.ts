@@ -273,4 +273,29 @@ test('Wave 3 UI fixes: fmtBTCExact precision, 140 vB ticker, NodeMap overrides, 
   assert.ok(feesSrc.includes('1w minimum window'), 'FeesTab must note 1w minimum window when 24h selected');
 });
 
+test('Wave 3 tab polish: split basis curves, Coinbase CDE label, Holders fallbacks & clean copy, Mining formula/neutral dash', () => {
+  const marketsSrc = readBitcoinSrc('MarketsTab.tsx');
+  assert.ok(marketsSrc.includes("'Coinbase (Spot / CDE)'") && !marketsSrc.includes('INTX'), 'MarketsTab must drop retired INTX label');
+  assert.ok(marketsSrc.includes("name: 'Deribit'") && marketsSrc.includes("name: 'Kraken'"), 'Basis curve must split Deribit and Kraken series');
+  assert.ok(marketsSrc.includes('Hyperliquid vs non-CME CEX OI'), 'DEX share subtitle must match non-CME denominator');
+  assert.ok(marketsSrc.includes('population SD'), 'RV30 tooltip must document /N population SD (D2)');
+
+  const holdersSrc = readBitcoinSrc('HoldersTab.tsx');
+  assert.ok(!holdersSrc.includes('`btc_coinage`'), 'HoldersTab must not render literal Markdown backticks');
+  assert.ok(holdersSrc.includes('of 21M max supply') && !holdersSrc.includes('} dominance'), 'HoldersTab must label treasury % as % of 21M max supply, not dominance');
+  assert.ok(holdersSrc.includes('latestSharePct'), 'HoldersTab must fall back to latest non-null exchange_share_pct');
+  assert.ok(holdersSrc.includes('Top 20 largest dormant UTXO spends'), 'Whale table note must not claim oldest/largest');
+
+  const miningSrc = readBitcoinSrc('MiningTab.tsx');
+  assert.ok(miningSrc.includes('Hashrate (3d)'), 'MiningTab KPI must label 3d current_hashrate_ehs honestly');
+  assert.ok(miningSrc.includes('/ 10¹⁸'), 'MiningTab implied hashrate HelpTip must include / 10^18');
+  assert.ok(!miningSrc.includes('§10.2') && !miningSrc.includes('§7.2'), 'MiningTab must not leak internal § section refs');
+
+  const valSrc = readBitcoinSrc('ValuationTab.tsx');
+  assert.ok(valSrc.includes('BTC close dots colored by 200WMA 4-week % change'), 'ValuationTab note must describe BTC close dots');
+
+  const chipSrc = readBitcoinSrc('BigQueryStatusChip.tsx');
+  assert.ok(!chipSrc.includes('statuses?.rollup'), 'BigQueryStatusChip must remove dead statuses?.rollup lookup');
+});
+
 

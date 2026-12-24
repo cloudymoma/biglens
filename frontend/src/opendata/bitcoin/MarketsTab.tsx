@@ -13,7 +13,7 @@ import type { BtcVenueRow } from './types';
 const VENUE_LABELS: Record<string, string> = {
   binance: 'Binance',
   okx: 'OKX',
-  coinbase: 'Coinbase (Spot / INTX / CDE)',
+  coinbase: 'Coinbase (Spot / CDE)',
   kraken: 'Kraken',
   hyperliquid: 'Hyperliquid',
   deribit: 'Deribit',
@@ -158,7 +158,16 @@ export default function MarketsTab({
     ],
   };
 
-  // ECharts option: Annualized Basis Curve
+  // ECharts option: Annualized Basis Curve (separate series per venue)
+  const toBasisTuple = (b: (typeof basis)[number]): [number, number, string, string, number] => [
+    Number(b.days_to_expiry.toFixed(2)),
+    Number(b.basis_apr_pct.toFixed(2)),
+    b.instrument,
+    b.venue,
+    b.future_price,
+  ];
+  const deribitBasis = basis.filter(b => b.venue === 'deribit').map(toBasisTuple);
+  const krakenBasis = basis.filter(b => b.venue === 'kraken').map(toBasisTuple);
   const basisOption = {
     tooltip: {
       ...CHART_TOOLTIP,
@@ -170,7 +179,11 @@ export default function MarketsTab({
         )}d<br/>Annualized basis: <b>${apr.toFixed(2)}% APR</b><br/>Future: ${fmtUSD(futPx)}</div>`;
       },
     },
-    grid: { left: 52, right: 24, top: 20, bottom: 36 },
+    legend: {
+      top: 0,
+      textStyle: { color: '#a1a1aa', fontSize: 11 },
+    },
+    grid: { left: 52, right: 24, top: 32, bottom: 36 },
     xAxis: {
       type: 'value',
       name: 'Days to Expiry',
@@ -190,18 +203,20 @@ export default function MarketsTab({
     },
     series: [
       {
-        name: 'Dated Futures',
+        name: 'Deribit',
         type: 'line',
         symbolSize: 9,
-        data: basis.map(b => [
-          Number(b.days_to_expiry.toFixed(2)),
-          Number(b.basis_apr_pct.toFixed(2)),
-          b.instrument,
-          b.venue,
-          b.future_price,
-        ]),
+        data: deribitBasis,
         itemStyle: { color: '#38bdf8' },
         lineStyle: { width: 2, color: '#38bdf8' },
+      },
+      {
+        name: 'Kraken',
+        type: 'line',
+        symbolSize: 9,
+        data: krakenBasis,
+        itemStyle: { color: '#a78bfa' },
+        lineStyle: { width: 2, color: '#a78bfa' },
       },
     ],
   };
@@ -414,7 +429,8 @@ export default function MarketsTab({
             <span>Deriv / Spot Ratio (Curated)</span>
             <HelpTip label="Curated derivatives / spot ratio">
               Σ curated derivatives 24h volume (Binance, OKX, Coinbase, Kraken, Hyperliquid, Deribit, Bybit) ÷ Σ curated
-              spot 24h volume (excluding anomaly/stale tickers).
+              spot 24h volume (Binance, Coinbase, OKX, Kraken, Bybit, Bitstamp, Bitfinex, Upbit; excluding anomaly/stale
+              tickers).
             </HelpTip>
           </div>
           <div className="mt-1 text-lg font-bold text-amber-300">
@@ -476,7 +492,7 @@ export default function MarketsTab({
           <div className="mt-1 text-lg font-bold text-emerald-300">
             {fmtPct(data.dex_share_pct, 2)}
           </div>
-          <div className="mt-0.5 text-[11px] text-zinc-500">Hyperliquid vs CEX perps</div>
+          <div className="mt-0.5 text-[11px] text-zinc-500">Hyperliquid vs non-CME CEX OI</div>
         </div>
 
         <div className="rounded-xl border border-zinc-800/80 bg-zinc-900/60 p-3.5">
@@ -502,7 +518,7 @@ export default function MarketsTab({
             <span>OI-Wtd Funding &amp; Vol</span>
             <HelpTip label="OI-weighted funding & volatility">
               OI-weighted annualized funding APR across direct venues (Σ APRᵢ·OIᵢ / Σ OIᵢ), plus Deribit DVOL vs 30-day
-              realized volatility (VRP = DVOL − RV30).
+              realized volatility (annualized population SD, ÷30; VRP = DVOL − RV30).
             </HelpTip>
           </div>
           <div className="mt-1 text-lg font-bold text-sky-300">
@@ -546,7 +562,7 @@ export default function MarketsTab({
                 <th className="py-2 pr-3 font-medium">Venue</th>
                 <th className="px-2 py-2 font-medium">Type</th>
                 <th className="px-2 py-2 text-right font-medium">Spot 24h Vol</th>
-                <th className="px-2 py-2 text-right font-medium">±2% Depth</th>
+                <th className="px-2 py-2 text-right font-medium">±2% Depth (avg side)</th>
                 <th className="px-2 py-2 text-right font-medium">Spread</th>
                 <th className="px-2 py-2 text-right font-medium">Perp/Fut 24h Vol</th>
                 <th className="px-2 py-2 text-right font-medium">Open Interest (USD)</th>
@@ -677,7 +693,7 @@ export default function MarketsTab({
                   <th className="px-2 py-2 text-right font-medium">Spot 24h</th>
                   <th className="px-2 py-2 text-right font-medium">Perp/Fut 24h</th>
                   <th className="px-2 py-2 text-right font-medium">Deriv / Spot</th>
-                  <th className="px-2 py-2 text-right font-medium">±2% Depth</th>
+                  <th className="px-2 py-2 text-right font-medium">±2% Depth (avg side)</th>
                   <th className="pl-2 py-2 text-right font-medium">Spread</th>
                 </tr>
               </thead>
