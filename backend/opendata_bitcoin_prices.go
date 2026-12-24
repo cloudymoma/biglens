@@ -22,7 +22,7 @@ const (
 	btcCoinbaseMaxCandleDays = 300
 
 	defaultBlockchainPriceURL  = "https://api.blockchain.info/charts/market-price?timespan=all&sampled=false&format=json"
-	defaultCoinMetricsPriceURL = "https://community-api.coinmetrics.io/v4/timeseries/asset-metrics?assets=btc&metrics=PriceUSD&frequency=1d&page_size=10000&start_time=2010-08-18&end_time=2015-07-25"
+	defaultCoinMetricsPriceURL = "https://community-api.coinmetrics.io/v4/timeseries/asset-metrics?assets=btc&metrics=PriceUSD&frequency=1d&page_size=10000&start_time=2010-08-18&end_time=2015-07-19"
 	defaultCoinbaseCandlesURL  = "https://api.exchange.coinbase.com/products/BTC-USD/candles"
 	defaultKrakenOHLCURL       = "https://api.kraken.com/0/public/OHLC?pair=XBTUSD&interval=1440"
 )
@@ -121,12 +121,13 @@ func (s *btcPriceSyncer) ensureLoaded(ctx context.Context) {
 		return
 	}
 	if s.store != nil {
-		if rows, err := s.store.loadBtcPrices(ctx); err == nil {
-			for _, r := range rows {
-				s.byDay[r.Day] = r
-			}
-			s.loaded = true
+		rows, err := s.store.loadBtcPrices(ctx)
+		if err != nil {
+			slog.Warn("btc prices: sqlite load failed", "error", err)
 			return
+		}
+		for _, r := range rows {
+			s.byDay[r.Day] = r
 		}
 	}
 	s.loaded = true
@@ -140,6 +141,7 @@ func (s *btcPriceSyncer) putRows(ctx context.Context, rows []btcPriceDay) {
 	if s.store != nil {
 		if err := s.store.upsertBtcPrices(ctx, rows, now); err != nil {
 			slog.Warn("btc prices: sqlite upsert failed", "error", err)
+			return
 		}
 	}
 	at := now.Format(time.RFC3339)
@@ -184,14 +186,22 @@ func (s *btcPriceSyncer) syncOnce(ctx context.Context) {
 	}
 	s.mu.RUnlock()
 
-	// 1. Bootstrap early history (2010-08-18..2015-07-19) if missing.
+	yesterday := civil.DateOf(s.now().UTC()).AddDays(-1)
+	bootMaxDay := yesterday.String()
+	if s.settings.Providers["coinbase"] || s.settings.Providers["kraken"] {
+		if bootMaxDay >= btcPriceCoinbaseStart {
+			bootMaxDay = "2015-07-19"
+		}
+	}
+
+	// 1. Bootstrap early history (2010-08-18..2015-07-19, or ..yesterday if exchange feeds disabled).
 	if earliest == "" || earliest > btcPriceCoverageStart {
 		var boot []btcPriceDay
 		if s.settings.Providers["blockchain_com"] {
-			boot = s.fetchBlockchainBootstrap(ctx)
+			boot = s.fetchBlockchainBootstrap(ctx, bootMaxDay)
 		}
 		if len(boot) == 0 && s.settings.Providers["coinmetrics"] {
-			boot = s.fetchCoinMetricsBootstrap(ctx)
+			boot = s.fetchCoinMetricsBootstrap(ctx, bootMaxDay)
 		}
 		if len(boot) > 0 {
 			s.putRows(ctx, boot)
@@ -201,9 +211,7 @@ func (s *btcPriceSyncer) syncOnce(ctx context.Context) {
 
 	// 2. Daily candles from 2015-07-20 through yesterday UTC.
 	// When Coinbase is enabled, start from latestCoinbase + 1 and advance only
-	// across contiguous stored days so a trailing-720d Kraken fallback cannot
-	// strand an older gap before Kraken's window.
-	yesterday := civil.DateOf(s.now().UTC()).AddDays(-1)
+	// across contiguous stored days matching the enabled exchange tier.
 	startDate, _ := civil.ParseDate(btcPriceCoinbaseStart)
 	baseCursor := latestExchange
 	if s.settings.Providers["coinbase"] {
@@ -219,11 +227,17 @@ func (s *btcPriceSyncer) syncOnce(ctx context.Context) {
 	}
 	s.mu.RLock()
 	for !startDate.After(yesterday) {
-		if r, ok := s.byDay[startDate.String()]; ok && r.Close > 0 {
-			startDate = startDate.AddDays(1)
-		} else {
+		r, ok := s.byDay[startDate.String()]
+		if !ok || r.Close <= 0 {
 			break
 		}
+		if s.settings.Providers["coinbase"] && r.Source != "coinbase" {
+			break
+		}
+		if !s.settings.Providers["coinbase"] && r.Source != "coinbase" && r.Source != "kraken" {
+			break
+		}
+		startDate = startDate.AddDays(1)
 	}
 	s.mu.RUnlock()
 	if startDate.After(yesterday) {
@@ -253,7 +267,7 @@ func (s *btcPriceSyncer) syncOnce(ctx context.Context) {
 	}
 }
 
-func (s *btcPriceSyncer) fetchBlockchainBootstrap(ctx context.Context) []btcPriceDay {
+func (s *btcPriceSyncer) fetchBlockchainBootstrap(ctx context.Context, maxDay string) []btcPriceDay {
 	var payload struct {
 		Values []struct {
 			X int64   `json:"x"`
@@ -270,7 +284,7 @@ func (s *btcPriceSyncer) fetchBlockchainBootstrap(ctx context.Context) []btcPric
 			continue
 		}
 		day := time.Unix(pt.X, 0).UTC().Format("2006-01-02")
-		if day < btcPriceCoverageStart {
+		if day < btcPriceCoverageStart || (maxDay != "" && day > maxDay) {
 			continue
 		}
 		out = append(out, btcPriceDay{
@@ -282,7 +296,7 @@ func (s *btcPriceSyncer) fetchBlockchainBootstrap(ctx context.Context) []btcPric
 	return out
 }
 
-func (s *btcPriceSyncer) fetchCoinMetricsBootstrap(ctx context.Context) []btcPriceDay {
+func (s *btcPriceSyncer) fetchCoinMetricsBootstrap(ctx context.Context, maxDay string) []btcPriceDay {
 	baseURL, err := url.Parse(s.coinmetricsURL)
 	if err != nil || baseURL.Host == "" {
 		return nil
@@ -307,7 +321,7 @@ func (s *btcPriceSyncer) fetchCoinMetricsBootstrap(ctx context.Context) []btcPri
 				continue
 			}
 			day := r.Time[:10]
-			if day < btcPriceCoverageStart {
+			if day < btcPriceCoverageStart || (maxDay != "" && day > maxDay) {
 				continue
 			}
 			v, ok := parseFiniteFloat(r.PriceUSD)
@@ -340,6 +354,7 @@ func (s *btcPriceSyncer) fetchCoinMetricsBootstrap(ctx context.Context) []btcPri
 
 func (s *btcPriceSyncer) fetchCoinbaseCandlesRange(ctx context.Context, from, to civil.Date) ([]btcPriceDay, bool) {
 	var all []btcPriceDay
+	fromStr, toStr := from.String(), to.String()
 	for cur := from; !cur.After(to); {
 		chunkEnd := cur.AddDays(btcCoinbaseMaxCandleDays - 1)
 		if chunkEnd.After(to) {
@@ -366,6 +381,9 @@ func (s *btcPriceSyncer) fetchCoinbaseCandlesRange(ctx context.Context, from, to
 				continue
 			}
 			day := time.Unix(int64(c[0]), 0).UTC().Format("2006-01-02")
+			if day < fromStr || day > toStr {
+				continue
+			}
 			low, high, open, closeP, vol := c[1], c[2], c[3], c[4], c[5]
 			all = append(all, btcPriceDay{
 				Day:    day,

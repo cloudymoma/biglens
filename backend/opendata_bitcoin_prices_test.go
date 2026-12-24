@@ -546,7 +546,7 @@ func TestFloatParsersRejectNonFinite(t *testing.T) {
 	store := openTestRiskStore(t)
 	syncer := newBtcPriceSyncer(store, BitcoinConfig{}.settings(), time.Now)
 	syncer.coinmetricsURL = cmSrv.URL
-	got := syncer.fetchCoinMetricsBootstrap(context.Background())
+	got := syncer.fetchCoinMetricsBootstrap(context.Background(), "")
 	if len(got) != 1 || got[0].Day != "2010-08-22" || math.Abs(got[0].Close-0.07) > 1e-9 {
 		t.Fatalf("fetchCoinMetricsBootstrap = %+v, want only valid day 2010-08-22 (non-finite rejected)", got)
 	}
@@ -631,7 +631,7 @@ func TestBtcCoinMetricsBootstrapRejectsCrossHostNextPage(t *testing.T) {
 	store := openTestRiskStore(t)
 	syncer := newBtcPriceSyncer(store, BitcoinConfig{}.settings(), time.Now)
 	syncer.coinmetricsURL = cmSrv.URL
-	got := syncer.fetchCoinMetricsBootstrap(context.Background())
+	got := syncer.fetchCoinMetricsBootstrap(context.Background(), "")
 	if evilHits.Load() != 0 {
 		t.Fatalf("cross-host next_page_url was followed (%d hits)", evilHits.Load())
 	}
@@ -671,5 +671,60 @@ func TestDatedIndicatorsResetAcrossCalendarGapsAndStatusMerge(t *testing.T) {
 	}
 	if c1, c2 := combineCGSourceStatus(a, b), combineCGSourceStatus(b, a); c1.Status != "stale" || c2.Status != "stale" || c1.Error != c2.Error {
 		t.Fatalf("combineCGSourceStatus order-dependent: c1=%+v c2=%+v", c1, c2)
+	}
+}
+
+func TestPriceSyncColdStartDoesNotSkipCoinbaseOrPersistToday(t *testing.T) {
+	bcHits, cbHits := 0, 0
+	bcSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		bcHits++
+		_, _ = w.Write([]byte(`{"values":[
+			{"x":1282089600,"y":0.07},
+			{"x":1437264000,"y":276.74},
+			{"x":1437350400,"y":280.00},
+			{"x":1795478400,"y":60500.00}
+		]}`))
+	}))
+	defer bcSrv.Close()
+	cbSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		cbHits++
+		_, _ = w.Write([]byte(`[
+			[1437350400,275.0,285.0,278.0,280.5,1234.5],
+			[1795478400,60000.0,61000.0,60100.0,60500.0,100.0]
+		]`))
+	}))
+	defer cbSrv.Close()
+
+	settings := BitcoinConfig{}.settings()
+	now := func() time.Time { return time.Date(2026, 11, 24, 10, 0, 0, 0, time.UTC) }
+	syncer := newBtcPriceSyncer(nil, settings, now)
+	syncer.blockchainURL = bcSrv.URL
+	syncer.coinbaseCandlesURL = cbSrv.URL
+	syncer.touch()
+	syncer.syncOnce(context.Background())
+
+	if bcHits == 0 || cbHits == 0 {
+		t.Fatalf("expected both blockchain.com (%d) and coinbase (%d) to be called", bcHits, cbHits)
+	}
+	if r, ok := syncer.byDay["2026-11-24"]; ok {
+		t.Fatalf("today's incomplete candle should not be persisted: %+v", r)
+	}
+	r20 := syncer.byDay["2015-07-20"]
+	if r20.Source != "coinbase" || r20.High == nil || *r20.High != 285.0 {
+		t.Fatalf("2015-07-20 should be Coinbase OHLCV, got %+v", r20)
+	}
+}
+
+func TestPriceSyncEnsureLoadedAndPutRowsRespectDBErrors(t *testing.T) {
+	store := openTestRiskStore(t)
+	_ = store.Close()
+	syncer := newBtcPriceSyncer(store, BitcoinConfig{}.settings(), time.Now)
+	syncer.ensureLoaded(context.Background())
+	if syncer.loaded {
+		t.Fatal("ensureLoaded latched loaded=true despite DB read error")
+	}
+	syncer.putRows(context.Background(), []btcPriceDay{{Day: "2026-10-01", Close: 60000, Source: "coinbase"}})
+	if _, ok := syncer.byDay["2026-10-01"]; ok {
+		t.Fatal("putRows mutated in-memory map despite DB upsert error")
 	}
 }
