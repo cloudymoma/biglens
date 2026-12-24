@@ -725,3 +725,26 @@ func TestMergeJoinIPsRejectsMixedAddressFamilyRange(t *testing.T) {
 		t.Fatalf("expected mixed IPv4/IPv6 range to be ignored, got %+v", hits)
 	}
 }
+
+func TestLoadLatestBtcNodesSnapshotNormalizesCountryNames(t *testing.T) {
+	store := openTestRiskStore(t)
+	snap := BtcNodes{
+		AsOf:      "2026-12-24T12:00:00Z",
+		Reachable: 100,
+		Clearnet:  50,
+		Countries: []BtcNodeCountry{
+			{Code: "CN", Name: "CN", Count: 20, SharePct: 40},
+			{Code: "CZ", Name: "Czechia", Count: 10, SharePct: 20},
+		},
+	}
+	if err := saveBtcNodesSnapshot(context.Background(), store, snap); err != nil {
+		t.Fatal(err)
+	}
+	got, err := loadLatestBtcNodesSnapshot(context.Background(), store)
+	if err != nil || got == nil || len(got.Countries) != 2 {
+		t.Fatalf("got=%+v err=%v", got, err)
+	}
+	if got.Countries[0].Name != "China" || got.Countries[1].Name != "Czech Republic" {
+		t.Fatalf("normalized country names = %+v, want China & Czech Republic", got.Countries)
+	}
+}

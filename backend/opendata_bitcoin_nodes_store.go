@@ -74,6 +74,11 @@ SELECT taken_at, payload FROM btc_nodes_snapshot ORDER BY taken_at DESC LIMIT 1`
 	if out.Countries == nil {
 		out.Countries = []BtcNodeCountry{}
 	}
+	for i := range out.Countries {
+		if name := btcCountryName(out.Countries[i].Code); name != "" {
+			out.Countries[i].Name = name
+		}
+	}
 	if out.ASNs == nil {
 		out.ASNs = []BtcNodeASN{}
 	}
