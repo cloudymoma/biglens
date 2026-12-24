@@ -334,3 +334,28 @@ func TestDeribitPerpAndExpiry(t *testing.T) {
 		t.Errorf("fetchDeribitDVOL = %+v, code=%q", dvol, dCode)
 	}
 }
+
+func TestParseKrakenFutureExpiry0800UTC(t *testing.T) {
+	exp, ok := parseKrakenFutureExpiry("FF_XBTUSD_261127", "")
+	if !ok {
+		t.Fatal("expected valid expiry")
+	}
+	want := time.Date(2026, 11, 27, 8, 0, 0, 0, time.UTC)
+	if !exp.Equal(want) {
+		t.Fatalf("expiry = %s, want %s", exp.Format(time.RFC3339), want.Format(time.RFC3339))
+	}
+}
+
+func TestFetchOKXRubikHistorySortedAscending(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"code":"0","data":[["1795305600000","2800000000","9000000000"],["1795219200000","2700000000","8000000000"]]}`))
+	}))
+	defer srv.Close()
+	pts, code := fetchOKXRubikHistory(context.Background(), srv.URL)
+	if code != "" || len(pts) != 2 {
+		t.Fatalf("code=%q len=%d", code, len(pts))
+	}
+	if pts[0].Date >= pts[1].Date {
+		t.Fatalf("expected ascending dates, got %s then %s", pts[0].Date, pts[1].Date)
+	}
+}

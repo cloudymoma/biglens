@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -498,6 +499,9 @@ func fetchOKXRubikHistory(ctx context.Context, baseURL string) ([]BtcOKXRubikPoi
 			Volume24hUSD: volUSD,
 		})
 	}
+	sort.Slice(out, func(i, j int) bool {
+		return out[i].Date < out[j].Date
+	})
 	return out, ""
 }
 
@@ -786,11 +790,11 @@ func parseKrakenFutureExpiry(symbol, maturityTime string) (time.Time, bool) {
 			return t.UTC(), true
 		}
 	}
-	// FF_XBTUSD_YYMMDD settles at 16:00 UTC on 20YY-MM-DD.
+	// FF_XBTUSD_YYMMDD settles at 08:00 UTC (confirmed via Kraken /derivatives/api/v3/instruments).
 	parts := strings.Split(symbol, "_")
 	if len(parts) == 3 && len(parts[2]) == 6 {
 		if d, err := time.Parse("060102", parts[2]); err == nil {
-			return time.Date(d.Year(), d.Month(), d.Day(), 16, 0, 0, 0, time.UTC), true
+			return time.Date(d.Year(), d.Month(), d.Day(), 8, 0, 0, 0, time.UTC), true
 		}
 	}
 	return time.Time{}, false
