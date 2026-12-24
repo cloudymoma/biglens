@@ -362,3 +362,22 @@ func TestComputeBtcMiningPoolsNakamotoDenominator(t *testing.T) {
 		t.Fatalf("conc499.Nakamoto = {Value:%v Denominator:%d}, want Value=2 Denominator=499", conc499.Nakamoto.Value, conc499.Nakamoto.Denominator)
 	}
 }
+
+func TestMiningPreRetargetDifficultyAndSubsidyFallback(t *testing.T) {
+	adjs := []BtcDifficultyHistoryPoint{
+		{Date: "2026-08-20", Difficulty: 125_000_000_000_000.0, AdjustmentPct: 25.0},
+	}
+	got := miningDifficultyForDate("2026-08-15", adjs, nil)
+	if math.Abs(got-100_000_000_000_000.0) > 1.0 {
+		t.Fatalf("pre-retarget diff = %.2f, want 100T", got)
+	}
+	if s := btcFallbackSubsidyBTCForDate("2024-04-19"); s != 6.25 {
+		t.Fatalf("2024-04-19 subsidy = %v, want 6.25", s)
+	}
+	if s := btcFallbackSubsidyBTCForDate("2024-04-20"); s != 3.125 {
+		t.Fatalf("2024-04-20 subsidy = %v, want 3.125", s)
+	}
+	if s := btcFallbackSubsidyBTCForDate("2028-04-20"); s != 1.5625 {
+		t.Fatalf("2028-04-20 subsidy = %v, want 1.5625", s)
+	}
+}

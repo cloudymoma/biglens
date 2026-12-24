@@ -3,6 +3,7 @@ package main
 import (
 	"math"
 	"testing"
+	"time"
 )
 
 func TestIndicatorSMAReturnsDrawdownPercentile(t *testing.T) {
@@ -177,5 +178,36 @@ func TestFundingAndBasisAPR(t *testing.T) {
 	b := basisAPR(82910, 82000, 71)
 	if math.Abs(b-5.70) > 0.01 {
 		t.Errorf("basisAPR = %.4f, want 5.70", b)
+	}
+}
+
+func TestSMASeriesDatedResetsOnInvalidDateAndRibbonDated(t *testing.T) {
+	dates := []string{"2026-01-01", "not-a-date", "2026-01-03", "2026-01-04"}
+	vals := []float64{10, 20, 30, 40}
+	got := smaSeriesDated(dates, vals, 2)
+	if got[0] != nil || got[1] != nil || got[2] != nil {
+		t.Fatalf("expected nil across invalid date boundary, got %+v", got[:3])
+	}
+	if got[3] == nil || math.Abs(*got[3]-35.0) > 1e-9 {
+		t.Fatalf("got[3] = %v, want 35.0", got[3])
+	}
+
+	rDates := make([]string, 70)
+	rVals := make([]float64, 70)
+	base := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	for i := 0; i < 70; i++ {
+		rDates[i] = base.AddDate(0, 0, i).Format("2006-01-02")
+		switch {
+		case i < 40:
+			rVals[i] = 600
+		case i < 55:
+			rVals[i] = 450
+		default:
+			rVals[i] = 750
+		}
+	}
+	rib := ribbonStateDated(rDates, rVals)
+	if rib.State != "recovery" || rib.LastCrossUpDays == nil || *rib.LastCrossUpDays > 30 {
+		t.Fatalf("ribbonStateDated = %+v, want recovery", rib)
 	}
 }

@@ -80,6 +80,7 @@ func returnsPct(vals []float64, lookback int) []*float64 {
 
 // realizedVol computes the annualized realized volatility (in %) over window log-return steps.
 // Requires at least window+1 closes; returns nil when history is shorter.
+// Uses population standard deviation (÷ window) per project convention (D2).
 func realizedVol(closes []float64, window int) []*float64 {
 	if window <= 1 || len(closes) < window+1 {
 		return nil
@@ -307,6 +308,50 @@ func ribbonState(hashrate []float64) BtcRibbonState {
 	}
 }
 
+// ribbonStateDated evaluates the 30d vs 60d calendar-dated moving averages of hashrate,
+// resetting across missing calendar days instead of indexing across gaps.
+func ribbonStateDated(dates []string, hashrate []float64) BtcRibbonState {
+	sma30 := smaSeriesDated(dates, hashrate, 30)
+	sma60 := smaSeriesDated(dates, hashrate, 60)
+	if sma30 == nil || sma60 == nil {
+		return BtcRibbonState{State: "warming_up"}
+	}
+	n := len(hashrate)
+	s30, s60 := sma30[n-1], sma60[n-1]
+	if s30 == nil || s60 == nil {
+		return BtcRibbonState{State: "warming_up"}
+	}
+	if *s30 < *s60 {
+		return BtcRibbonState{State: "capitulation", SMA30: sma30, SMA60: sma60}
+	}
+	dLast, errLast := civil.ParseDate(dates[n-1])
+	var crossDays *int
+	for i := n - 1; i >= 1; i-- {
+		if sma30[i] != nil && sma60[i] != nil && sma30[i-1] != nil && sma60[i-1] != nil {
+			if *sma30[i] >= *sma60[i] && *sma30[i-1] < *sma60[i-1] {
+				d := (n - 1) - i
+				if errLast == nil {
+					if dCross, errC := civil.ParseDate(dates[i]); errC == nil {
+						d = dLast.DaysSince(dCross)
+					}
+				}
+				crossDays = &d
+				break
+			}
+		}
+	}
+	state := "normal"
+	if crossDays != nil && *crossDays <= 30 {
+		state = "recovery"
+	}
+	return BtcRibbonState{
+		State:           state,
+		SMA30:           sma30,
+		SMA60:           sma60,
+		LastCrossUpDays: crossDays,
+	}
+}
+
 // nakamoto returns the minimum number of entities needed to exceed 50% of the
 // total (excluding any labels listed in exclude).
 func nakamoto(shares map[string]int64, exclude ...string) int {
@@ -398,7 +443,13 @@ func smaSeriesDated(dates []string, vals []float64, window int) []*float64 {
 	)
 	for i, v := range vals {
 		d, err := civil.ParseDate(dates[i])
-		if err != nil || (hasPrev && d != prevDate.AddDays(1)) {
+		if err != nil {
+			sum = 0
+			runStart = i + 1
+			hasPrev = false
+			continue
+		}
+		if hasPrev && d != prevDate.AddDays(1) {
 			sum = v
 			runStart = i
 		} else {
@@ -408,8 +459,8 @@ func smaSeriesDated(dates []string, vals []float64, window int) []*float64 {
 			}
 		}
 		prevDate = d
-		hasPrev = err == nil
-		if hasPrev && i-runStart >= window-1 {
+		hasPrev = true
+		if i-runStart >= window-1 {
 			avg := sum / float64(window)
 			out[i] = &avg
 		}
@@ -453,6 +504,7 @@ func puellSeriesDated(dates []string, dailyIssuanceUSD []float64) []*float64 {
 
 // realizedVolDated computes annualized realized volatility (in %) over window
 // consecutive 1-day log returns, skipping windows that span calendar gaps.
+// Uses population standard deviation (÷ window) per project convention (D2).
 func realizedVolDated(dates []string, closes []float64, window int) []*float64 {
 	if window <= 1 || len(closes) < window+1 || len(dates) != len(closes) {
 		return nil

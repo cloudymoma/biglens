@@ -395,3 +395,31 @@ func TestBitcoinValuationWarmingUp(t *testing.T) {
 		t.Errorf("len(Series) = %d, want 0", len(out.Series))
 	}
 }
+
+func TestBitcoinValuationExposesCMMVRVAndFearGreedDates(t *testing.T) {
+	fngRaw := []byte(`{"data":[{"value":"25","value_classification":"Extreme Fear","timestamp":"1795478400"}]}`)
+	cmRaw := []byte(`{"data":[{"asset":"btc","time":"2026-10-14T00:00:00Z","CapMVRVCur":"1.85","PriceUSD":"61000"}]}`)
+	stubValuationUpstreams(t, cmRaw, fngRaw)
+
+	h := newTestBitcoinHandler(t)
+	seedTestPrices(t, h, "2026-03-01", "2026-10-15", func(idx int, _ civil.Date) float64 {
+		return 60000.0 + float64(idx)*10.0
+	})
+
+	req := httptest.NewRequest(http.MethodGet, "/api/opendata/bitcoin/valuation?range=1y", nil)
+	rec := httptest.NewRecorder()
+	h.BitcoinValuation(rec, req)
+	var out BtcValuationData
+	if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+		t.Fatal(err)
+	}
+	if out.Latest.Date != "2026-10-15" {
+		t.Fatalf("Latest.Date = %q, want 2026-10-15", out.Latest.Date)
+	}
+	if out.Latest.CMMVRVDate != "2026-10-14" {
+		t.Fatalf("Latest.CMMVRVDate = %q, want 2026-10-14", out.Latest.CMMVRVDate)
+	}
+	if out.Latest.FearGreedDate != "2026-11-24" {
+		t.Fatalf("Latest.FearGreedDate = %q, want 2026-11-24", out.Latest.FearGreedDate)
+	}
+}

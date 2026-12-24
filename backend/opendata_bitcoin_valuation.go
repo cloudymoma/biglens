@@ -58,6 +58,7 @@ type BtcValuationLatest struct {
 	Mayer                *float64 `json:"mayer"`
 	MayerPctlSince2011   *float64 `json:"mayer_pctl_since_2011"`
 	CMMVRV               *float64 `json:"cm_mvrv"`
+	CMMVRVDate           string   `json:"cm_mvrv_date,omitempty"`
 	CMMVRVPctlSince2011  *float64 `json:"cm_mvrv_pctl_since_2011"`
 	BigLensMVRV          *float64 `json:"biglens_mvrv,omitempty"`
 	MVRVDeltaPct         *float64 `json:"mvrv_delta_pct,omitempty"`
@@ -70,6 +71,7 @@ type BtcValuationLatest struct {
 	HalvingCycleDay      *int     `json:"halving_cycle_day,omitempty"`
 	FearGreedValue       *int     `json:"fear_greed_value,omitempty"`
 	FearGreedClass       string   `json:"fear_greed_class,omitempty"`
+	FearGreedDate        string   `json:"fear_greed_date,omitempty"`
 }
 
 // BtcValuationData is the payload returned by GET /api/opendata/bitcoin/valuation.
@@ -355,10 +357,13 @@ func (h *APIHandler) buildBitcoinValuation(ctx context.Context, rangeKey string,
 			latest.MayerPctlSince2011 = &pctl
 		}
 		latest.CMMVRV = last.CMMVRV
-		if latest.CMMVRV == nil && len(cmRows) > 0 {
+		if latest.CMMVRV != nil {
+			latest.CMMVRVDate = last.Date
+		} else if len(cmRows) > 0 {
 			for i := len(cmRows) - 1; i >= 0; i-- {
 				if cmRows[i].CapMVRVCur != nil {
 					latest.CMMVRV = cmRows[i].CapMVRVCur
+					latest.CMMVRVDate = cmRows[i].Date
 					break
 				}
 			}
@@ -414,6 +419,7 @@ func (h *APIHandler) buildBitcoinValuation(ctx context.Context, rangeKey string,
 		val := lastFnG.Value
 		latest.FearGreedValue = &val
 		latest.FearGreedClass = lastFnG.Classification
+		latest.FearGreedDate = lastFnG.Date
 	}
 
 	sliced := fullSeries

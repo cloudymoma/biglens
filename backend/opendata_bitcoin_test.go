@@ -281,3 +281,20 @@ func TestBtcCachedSourceDetachesCallerContext(t *testing.T) {
 		t.Fatalf("btcCachedSource status after caller cancel = %+v, want ok", st)
 	}
 }
+
+func TestBtcHalvingAtEpochUses600sAfterCurrentRetarget(t *testing.T) {
+	now := time.Date(2026, 11, 24, 0, 0, 0, 0, time.UTC)
+	h := btcHalvingAtEpoch(977_312, now, 545.279, 448)
+	if h.EstAt == nil {
+		t.Fatal("EstAt is nil")
+	}
+	est, err := time.Parse(time.RFC3339, *h.EstAt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantSec := 448.0*545.279 + (72_688.0-448.0)*600.0
+	gotSec := est.Sub(now).Seconds()
+	if math.Abs(gotSec-wantSec) > 2.0 {
+		t.Fatalf("EstAt offset = %.1fs (%s), want %.1fs", gotSec, *h.EstAt, wantSec)
+	}
+}

@@ -386,13 +386,17 @@ func (h *APIHandler) buildBtcMiningData(ctx context.Context, r *http.Request, pe
 		}
 	}
 	avgBlockSec := btcDefaultBlockSec
+	var remRetarget int64
 	if diffAdj != nil && diffAdj.AvgBlockSeconds > 0 {
 		avgBlockSec = diffAdj.AvgBlockSeconds
 		if tipHeight == 0 && diffAdj.NextRetargetHeight > diffAdj.RemainingBlocks {
 			tipHeight = diffAdj.NextRetargetHeight - diffAdj.RemainingBlocks
 		}
 	}
-	halving := btcHalvingAt(tipHeight, now, avgBlockSec)
+	if diffAdj != nil && diffAdj.RemainingBlocks > 0 {
+		remRetarget = diffAdj.RemainingBlocks
+	}
+	halving := btcHalvingAtEpoch(tipHeight, now, avgBlockSec, remRetarget)
 
 	var (
 		hrPoints    = []BtcHashratePoint{}
@@ -423,18 +427,21 @@ func (h *APIHandler) buildBtcMiningData(ctx context.Context, r *http.Request, pe
 			return 0
 		})
 		ehVals := make([]float64, 0, len(rawHR))
+		hrDates := make([]string, 0, len(rawHR))
 		hrPoints = make([]BtcHashratePoint, 0, len(rawHR))
 		for _, pt := range rawHR {
 			t := time.Unix(pt.Timestamp, 0).UTC()
+			day := t.Format("2006-01-02")
 			eh := pt.AvgHashrate / 1e18
 			ehVals = append(ehVals, eh)
+			hrDates = append(hrDates, day)
 			hrPoints = append(hrPoints, BtcHashratePoint{
-				Date:        t.Format("2006-01-02"),
+				Date:        day,
 				TS:          t.Format(time.RFC3339),
 				HashrateEHs: eh,
 			})
 		}
-		ribbon = ribbonState(ehVals)
+		ribbon = ribbonStateDated(hrDates, ehVals)
 		for i := range hrPoints {
 			if i < len(ribbon.SMA30) {
 				hrPoints[i].SMA30EHs = ribbon.SMA30[i]
@@ -495,34 +502,18 @@ func (h *APIHandler) buildBtcMiningData(ctx context.Context, r *http.Request, pe
 		}
 	}
 
-	diffForDate := func(day string) float64 {
-		var d float64
-		for _, adj := range adjustments {
-			if adj.Date <= day && adj.Difficulty > 0 {
-				d = adj.Difficulty
-			}
-		}
-		if d <= 0 && len(adjustments) > 0 {
-			d = adjustments[0].Difficulty
-		}
-		if d <= 0 && currDiff != nil {
-			d = *currDiff
-		}
-		return d
-	}
-
 	today := now.Format("2006-01-02")
 	hashpriceSeries := make([]BtcHashpricePoint, 0, len(hrPoints))
 	for _, hp := range hrPoints {
-		diff := diffForDate(hp.Date)
+		diff := miningDifficultyForDate(hp.Date, adjustments, currDiff)
 		if diff <= 0 {
 			continue
 		}
 		rewBTC := rewardByDay[hp.Date]
-		if rewBTC <= 0 && halving.SubsidyNowBTC != nil {
-			rewBTC = *halving.SubsidyNowBTC
-			if hp.Date < "2024-04-20" {
-				rewBTC = 6.25
+		if rewBTC <= 0 {
+			rewBTC = btcFallbackSubsidyBTCForDate(hp.Date)
+			if rewBTC <= 0 && halving.SubsidyNowBTC != nil {
+				rewBTC = *halving.SubsidyNowBTC
 			}
 		}
 		if rewBTC <= 0 {
@@ -790,4 +781,42 @@ func (h *APIHandler) BitcoinMining(w http.ResponseWriter, r *http.Request) {
 	period := normalizeMempoolMiningPeriod(r.URL.Query().Get("period"))
 	data := h.buildBtcMiningData(r.Context(), r, period)
 	writeJSON(w, data)
+}
+
+func miningDifficultyForDate(day string, adjustments []BtcDifficultyHistoryPoint, currDiff *float64) float64 {
+	var d float64
+	for _, adj := range adjustments {
+		if adj.Date <= day && adj.Difficulty > 0 {
+			d = adj.Difficulty
+		}
+	}
+	if d <= 0 && len(adjustments) > 0 && adjustments[0].Difficulty > 0 {
+		mult := 1.0 + adjustments[0].AdjustmentPct/100.0
+		if mult > 0.2 && mult < 5.0 {
+			d = adjustments[0].Difficulty / mult
+		} else {
+			d = adjustments[0].Difficulty
+		}
+	}
+	if d <= 0 && currDiff != nil {
+		d = *currDiff
+	}
+	return d
+}
+
+func btcFallbackSubsidyBTCForDate(day string) float64 {
+	switch {
+	case day < "2012-11-28":
+		return 50.0
+	case day < "2016-07-09":
+		return 25.0
+	case day < "2020-05-11":
+		return 12.5
+	case day < "2024-04-20":
+		return 6.25
+	case day < "2028-04-15":
+		return 3.125
+	default:
+		return 1.5625
+	}
 }

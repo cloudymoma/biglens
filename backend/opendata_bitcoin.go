@@ -629,6 +629,44 @@ func btcHalvingAt(height int64, now time.Time, avgBlockSeconds float64) BtcHalvi
 	}
 }
 
+// btcHalvingAtEpoch projects the next halving using avgBlockSeconds only for
+// remainingRetargetBlocks in the current 2,016-block difficulty epoch, then
+// reverts to Bitcoin's 600-second protocol target for all subsequent epochs.
+func btcHalvingAtEpoch(height int64, now time.Time, avgBlockSeconds float64, remainingRetargetBlocks int64) BtcHalving {
+	if height <= 0 {
+		return BtcHalving{}
+	}
+	nextHeight := (height/210_000 + 1) * 210_000
+	rem := nextHeight - height
+	secPerBlock := avgBlockSeconds
+	if secPerBlock <= 0 {
+		secPerBlock = btcDefaultBlockSec
+	}
+	curEpochBlocks := remainingRetargetBlocks
+	if curEpochBlocks <= 0 {
+		curEpochBlocks = 2016 - (height % 2016)
+	}
+	if curEpochBlocks > rem {
+		curEpochBlocks = rem
+	}
+	futureBlocks := rem - curEpochBlocks
+	totalSec := float64(curEpochBlocks)*secPerBlock + float64(futureBlocks)*btcDefaultBlockSec
+	estAt := now.UTC().Add(time.Duration(totalSec) * time.Second).Format(time.RFC3339)
+	subNow := float64(btcSubsidySats(height)) / 1e8
+	subNext := float64(btcSubsidySats(nextHeight)) / 1e8
+	supplyBTC := float64(btcScheduledSupply(height)) / 1e8
+	pctOf21M := supplyBTC / btcTotalMaxSupply * 100
+	return BtcHalving{
+		NextHeight:      &nextHeight,
+		BlocksRemaining: &rem,
+		EstAt:           &estAt,
+		SubsidyNowBTC:   &subNow,
+		SubsidyNextBTC:  &subNext,
+		ScheduledSupply: &supplyBTC,
+		PctOf21M:        &pctOf21M,
+	}
+}
+
 // btcDifficultyFromBits decodes the compact target: 65535/mantissa × 256^(29−exponent).
 func btcDifficultyFromBits(bits string) (float64, error) {
 	v, err := strconv.ParseUint(bits, 16, 32)

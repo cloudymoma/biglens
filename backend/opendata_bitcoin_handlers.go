@@ -378,10 +378,14 @@ func (h *APIHandler) BitcoinLive(w http.ResponseWriter, r *http.Request) {
 	}
 
 	avgBlockSec := btcDefaultBlockSec
+	var remRetarget int64
 	if d, ok := diffVal.(*BtcDifficultyAdj); ok && d != nil {
 		out.Difficulty = d
 		if d.AvgBlockSeconds > 0 {
 			avgBlockSec = d.AvgBlockSeconds
+		}
+		if d.RemainingBlocks > 0 {
+			remRetarget = d.RemainingBlocks
 		}
 	}
 	if p, ok := poolsVal.(*btcMempoolPoolsSummary); ok && p != nil {
@@ -395,7 +399,7 @@ func (h *APIHandler) BitcoinLive(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	out.Halving = btcHalvingAt(tipHeight, now, avgBlockSec)
+	out.Halving = btcHalvingAtEpoch(tipHeight, now, avgBlockSec, remRetarget)
 	out.Sources = []SourceStatus{spotSrc, diffSrc}
 	if poolsSrc.ID != "" && poolsSrc.Status != "ok" && diffSrc.Status == "ok" {
 		out.Sources = append(out.Sources, poolsSrc)
