@@ -28,7 +28,6 @@ type marketsTestUpstream struct {
 	prevFapi       string
 	prevDapi       string
 	prevOKX        string
-	prevINTX       string
 	prevCDE        string
 	prevKraken     string
 	prevHL         string
@@ -60,7 +59,6 @@ func startMarketsTestUpstream(t *testing.T) *marketsTestUpstream {
 	okxOI := readFix("okx_swap_oi.json")
 	okxFund := readFix("okx_swap_funding.json")
 	okxRubik := []byte(`{"code":"0","data":[["1760572800000","3463070000","5684230000"],["1760659200000","3510000000","5820000000"]]}`)
-	cbINTX := readFix("coinbase_intx_btc_perp.json")
 	cbCDE := readFix("coinbase_cde_bip.json")
 	krTickers := readFix("kraken_futures_tickers.json")
 	hlMeta := readFix("hyperliquid_meta_and_ctx.json")
@@ -125,13 +123,7 @@ func startMarketsTestUpstream(t *testing.T) *marketsTestUpstream {
 			case strings.Contains(p, "/rubik/"):
 				_, _ = w.Write(okxRubik)
 			}
-		case strings.HasSuffix(p, "/instruments/BTC-PERP"):
-			if st := int(up.coinbaseStatus.Load()); st != http.StatusOK {
-				w.WriteHeader(st)
-				return
-			}
-			_, _ = w.Write(cbINTX)
-		case strings.Contains(p, "/market/products/BIP-20DEC30-CDE"):
+		case strings.Contains(p, "/market/products"):
 			if st := int(up.coinbaseStatus.Load()); st != http.StatusOK {
 				w.WriteHeader(st)
 				return
@@ -189,8 +181,7 @@ func startMarketsTestUpstream(t *testing.T) *marketsTestUpstream {
 	up.prevFapi = btcBinanceFapiBaseURL
 	up.prevDapi = btcBinanceDapiBaseURL
 	up.prevOKX = btcOKXBaseURL
-	up.prevINTX = btcCoinbaseINTXPerpURL
-	up.prevCDE = btcCoinbaseCDEBIPURL
+	up.prevCDE = btcCoinbaseCDEProductsURL
 	up.prevKraken = btcKrakenFuturesTickURL
 	up.prevHL = btcHyperliquidInfoURL
 	up.prevDeribit = btcDeribitBaseURL
@@ -203,8 +194,7 @@ func startMarketsTestUpstream(t *testing.T) *marketsTestUpstream {
 	btcBinanceFapiBaseURL = u
 	btcBinanceDapiBaseURL = u
 	btcOKXBaseURL = u
-	btcCoinbaseINTXPerpURL = u + "/api/v1/instruments/BTC-PERP"
-	btcCoinbaseCDEBIPURL = u + "/api/v3/brokerage/market/products/BIP-20DEC30-CDE"
+	btcCoinbaseCDEProductsURL = u + "/api/v3/brokerage/market/products?product_type=FUTURE"
 	btcKrakenFuturesTickURL = u + "/derivatives/api/v3/tickers"
 	btcHyperliquidInfoURL = u + "/hl/info"
 	btcDeribitBaseURL = u
@@ -218,8 +208,7 @@ func startMarketsTestUpstream(t *testing.T) *marketsTestUpstream {
 		btcBinanceFapiBaseURL = up.prevFapi
 		btcBinanceDapiBaseURL = up.prevDapi
 		btcOKXBaseURL = up.prevOKX
-		btcCoinbaseINTXPerpURL = up.prevINTX
-		btcCoinbaseCDEBIPURL = up.prevCDE
+		btcCoinbaseCDEProductsURL = up.prevCDE
 		btcKrakenFuturesTickURL = up.prevKraken
 		btcHyperliquidInfoURL = up.prevHL
 		btcDeribitBaseURL = up.prevDeribit
@@ -885,5 +874,38 @@ func TestBtcMarketDailySnapshotSyncsUntouchedPricesBeforeCapture(t *testing.T) {
 	}
 	if cov := ps.priceCoverage(); cov.Latest != "2026-10-16" {
 		t.Fatalf("price coverage latest = %q, want 2026-10-16", cov.Latest)
+	}
+}
+
+func TestMarketsCFTCCDEFallbackUpdatesCoinbaseRowWithoutDuplicateOIShare(t *testing.T) {
+	up := startMarketsTestUpstream(t)
+	up.coinbaseStatus.Store(http.StatusInternalServerError)
+
+	h := newTestBitcoinHandler(t)
+	h.btc.now = func() time.Time { return time.Date(2026, 10, 17, 1, 0, 0, 0, time.UTC) }
+
+	rec := httptest.NewRecorder()
+	h.BitcoinMarkets(rec, httptest.NewRequest(http.MethodGet, "/api/opendata/bitcoin/markets", nil))
+	var data BtcMarketsData
+	if err := json.Unmarshal(rec.Body.Bytes(), &data); err != nil {
+		t.Fatal(err)
+	}
+	var cbRows int
+	var cbVenueOI *float64
+	for _, r := range data.Venues {
+		if r.Venue == "coinbase" {
+			cbVenueOI = r.OIUSD
+		}
+	}
+	for _, sh := range data.OIShares {
+		if sh.Venue == "coinbase" {
+			cbRows++
+		}
+	}
+	if cbVenueOI == nil || *cbVenueOI <= 0 {
+		t.Fatalf("expected CFTC CDE fallback to populate venues[coinbase].OIUSD, got %v", cbVenueOI)
+	}
+	if cbRows != 1 {
+		t.Fatalf("oi_shares coinbase entries = %d, want 1", cbRows)
 	}
 }

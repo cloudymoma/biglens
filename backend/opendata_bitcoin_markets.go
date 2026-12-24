@@ -174,6 +174,7 @@ func (h *APIHandler) buildMarketsData(ctx context.Context) BtcMarketsData {
 		okxRubikVal    any
 		okxRubikSrc    SourceStatus
 		deribitDVOLVal any
+		deribitDVOLSrc SourceStatus
 	)
 
 	type directResult struct {
@@ -244,7 +245,7 @@ func (h *APIHandler) buildMarketsData(ctx context.Context) BtcMarketsData {
 		})
 	})
 	runBounded(&wg, func() {
-		deribitDVOLVal, _ = h.btcCachedSource(ctx, btcMarketsDeribitDVOLKey, btcMarketsDeribitDVOLTTL, "deribit", func(c context.Context) (any, string) {
+		deribitDVOLVal, deribitDVOLSrc = h.btcCachedSource(ctx, btcMarketsDeribitDVOLKey, btcMarketsDeribitDVOLTTL, "deribit", func(c context.Context) (any, string) {
 			pts, code := fetchDeribitDVOL(c, btcDeribitBaseURL, now, 365)
 			if code != "" {
 				return nil, code
@@ -403,11 +404,12 @@ func (h *APIHandler) buildMarketsData(ctx context.Context) BtcMarketsData {
 				row.Funding8hPct = d.Funding8hPct
 				row.FundingAPRPct = d.FundingAPRPct
 				row.PremiumPct = d.PremiumPct
+				if d.PartialWarning != "" && src.Status == "ok" {
+					src.Status = "stale"
+					src.Error = d.PartialWarning
+				}
 				if len(d.BasisPoints) > 0 {
 					basisPoints = append(basisPoints, d.BasisPoints...)
-				}
-				if len(d.DVOLSeries) > 0 {
-					dvolSeries = d.DVOLSeries
 				}
 				if vID == "coinbase" && d.CDEOIUSD != nil {
 					cdeOIUSD = *d.CDEOIUSD
@@ -499,13 +501,24 @@ func (h *APIHandler) buildMarketsData(ctx context.Context) BtcMarketsData {
 			hyperliquidOIUSD = oi
 		}
 	}
-	var cdeFallbackOIUSD float64
 	if !hasCDEOI && cot != nil && cot.CDEOIBTC > 0 && refPriceUSD > 0 {
 		cdeOIUSD = cot.CDEOIBTC * refPriceUSD
-		cdeFallbackOIUSD = cdeOIUSD
 		hasCDEOI = true
 		totalOIUSD += cdeOIUSD
 		perpOIExclCME += cdeOIUSD
+		for i := range venues {
+			if venues[i].Venue == "coinbase" {
+				venues[i].OIUSD = btcFloatPtr(cdeOIUSD)
+				venues[i].OIBTC = btcFloatPtr(cot.CDEOIBTC)
+				venues[i].Weekly = true
+				if len(venues[i].Sources) > 0 {
+					venues[i].Sources[0].Via = "cftc"
+					venues[i].Sources[0].Status = cftcSrc.Status
+					venues[i].Sources[0].AsOf = cot.AsOfReportDate
+				}
+				break
+			}
+		}
 	}
 
 	var oiShares []BtcOIShare
@@ -532,17 +545,6 @@ func (h *APIHandler) buildMarketsData(ctx context.Context) BtcMarketsData {
 				SharePct: (*r.OIUSD / totalOIUSD) * 100.0,
 				Weekly:   r.Weekly,
 				Via:      via,
-			})
-		}
-		if cdeFallbackOIUSD > 0 {
-			oiShares = append(oiShares, BtcOIShare{
-				Venue:    "coinbase",
-				Kind:     "cex_us",
-				OIUSD:    cdeFallbackOIUSD,
-				OIBTC:    cot.CDEOIBTC,
-				SharePct: (cdeFallbackOIUSD / totalOIUSD) * 100.0,
-				Weekly:   true,
-				Via:      "cftc",
 			})
 		}
 		sort.Slice(oiShares, func(i, j int) bool {
@@ -639,6 +641,15 @@ func (h *APIHandler) buildMarketsData(ctx context.Context) BtcMarketsData {
 			if sources[i].ID == "okx" && sources[i].Status == "ok" {
 				sources[i].Status = okxRubikSrc.Status
 				sources[i].Error = okxRubikSrc.Error
+			}
+		}
+	}
+	if deribitDVOLSrc.ID != "" && deribitDVOLSrc.Status != "ok" && deribitDVOLSrc.Status != "disabled" {
+		// Surface DVOL degradation if the primary Deribit adapter was ok.
+		for i := range sources {
+			if sources[i].ID == "deribit" && sources[i].Status == "ok" {
+				sources[i].Status = deribitDVOLSrc.Status
+				sources[i].Error = deribitDVOLSrc.Error
 			}
 		}
 	}

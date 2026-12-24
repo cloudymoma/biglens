@@ -170,32 +170,20 @@ func TestOKXSwap(t *testing.T) {
 	}
 }
 
-func TestCoinbaseINTXAndCDE(t *testing.T) {
+func TestCoinbaseCDEFixture(t *testing.T) {
 	ctx := context.Background()
-	intxRaw, err := os.ReadFile("testdata/bitcoin/coinbase_intx_btc_perp.json")
-	if err != nil {
-		t.Fatal(err)
-	}
 	cdeRaw, err := os.ReadFile("testdata/bitcoin/coinbase_cde_bip.json")
 	if err != nil {
 		t.Fatal(err)
 	}
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch r.URL.Path {
-		case "/intx":
-			_, _ = w.Write(intxRaw)
-		case "/cde":
-			_, _ = w.Write(cdeRaw)
-		default:
-			w.WriteHeader(http.StatusNotFound)
-		}
+		_, _ = w.Write(cdeRaw)
 	}))
 	defer srv.Close()
 
 	adapter := newCoinbaseAdapter()
-	adapter.intxURL = srv.URL + "/intx"
-	adapter.cdeURL = srv.URL + "/cde"
+	adapter.cdeProductsURL = srv.URL
 
 	d, code := adapter.Fetch(ctx)
 	if code != "" {
@@ -207,11 +195,8 @@ func TestCoinbaseINTXAndCDE(t *testing.T) {
 	if d.FundingAPRPct == nil || math.Abs(*d.FundingAPRPct-8.76) > 1e-6 {
 		t.Errorf("FundingAPRPct = %v, want 8.76%% (hourly 0.00001 * 8760 * 100)", d.FundingAPRPct)
 	}
-	if d.INTXNotional24hUSD != nil {
-		t.Errorf("INTXNotional24hUSD = %v, want nil when notional_24hr is 0 (never an average)", *d.INTXNotional24hUSD)
-	}
 	if d.Deriv24hUSD != nil {
-		t.Errorf("Deriv24hUSD = %v, want nil when both notional_24hr and CDE volume_24h are 0", *d.Deriv24hUSD)
+		t.Errorf("Deriv24hUSD = %v, want nil when CDE volume_24h is 0", *d.Deriv24hUSD)
 	}
 }
 
@@ -357,5 +342,114 @@ func TestFetchOKXRubikHistorySortedAscending(t *testing.T) {
 	}
 	if pts[0].Date >= pts[1].Date {
 		t.Fatalf("expected ascending dates, got %s then %s", pts[0].Date, pts[1].Date)
+	}
+}
+
+func TestDeribitIncludesUSDCPerpWithContractWeightedFunding(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/public/ticker":
+			_, _ = w.Write([]byte(`{"result":{"instrument_name":"BTC-PERPETUAL","mark_price":50000,"index_price":50000,"open_interest":100000000,"funding_8h":0.0001,"stats":{"volume_usd":200000000}}}`))
+		case r.URL.Path == "/public/get_book_summary_by_currency" && r.URL.Query().Get("currency") == "BTC":
+			_, _ = w.Write([]byte(`{"result":[]}`))
+		case r.URL.Path == "/public/get_book_summary_by_currency" && r.URL.Query().Get("currency") == "USDC":
+			_, _ = w.Write([]byte(`{"result":[{"instrument_name":"BTC_USDC-PERPETUAL","mark_price":50000,"open_interest":2000,"volume_usd":300000000,"funding_8h":0.0003}]}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	ad := newDeribitAdapter(func() time.Time { return time.Date(2026, 11, 24, 0, 0, 0, 0, time.UTC) })
+	ad.baseURL = srv.URL
+	got, code := ad.Fetch(context.Background())
+	if code != "" {
+		t.Fatalf("Fetch code = %q", code)
+	}
+	if got.Deriv24hUSD == nil || math.Abs(*got.Deriv24hUSD-500_000_000) > 1 {
+		t.Fatalf("Deriv24hUSD = %v, want 500M", got.Deriv24hUSD)
+	}
+	if got.OIUSD == nil || math.Abs(*got.OIUSD-200_000_000) > 1 {
+		t.Fatalf("OIUSD = %v, want 200M", got.OIUSD)
+	}
+	if got.PerpOIUSD == nil || math.Abs(*got.PerpOIUSD-200_000_000) > 1 {
+		t.Fatalf("PerpOIUSD = %v, want 200M", got.PerpOIUSD)
+	}
+	wantAPR := (fundingAPR(0.0001, 8.0) + fundingAPR(0.0003, 8.0)) / 2.0
+	if got.FundingAPRPct == nil || math.Abs(*got.FundingAPRPct-wantAPR) > 1e-6 {
+		t.Fatalf("FundingAPRPct = %v, want %.4f (contract-weighted, zero skew)", got.FundingAPRPct, wantAPR)
+	}
+}
+
+func TestOKXIncludesInverseSwapAndPremium(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		inst := r.URL.Query().Get("instId")
+		switch r.URL.Path {
+		case "/api/v5/market/ticker":
+			if inst == "BTC-USD-SWAP" {
+				_, _ = w.Write([]byte(`{"code":"0","data":[{"instId":"BTC-USD-SWAP","last":"50000","volCcy24h":"1000"}]}`))
+				return
+			}
+			_, _ = w.Write([]byte(`{"code":"0","data":[{"instId":"BTC-USDT-SWAP","last":"50000","volCcy24h":"2000"}]}`))
+		case "/api/v5/public/open-interest":
+			if inst == "BTC-USD-SWAP" {
+				_, _ = w.Write([]byte(`{"code":"0","data":[{"instId":"BTC-USD-SWAP","oiCcy":"1000","oiUsd":"50000000"}]}`))
+				return
+			}
+			_, _ = w.Write([]byte(`{"code":"0","data":[{"instId":"BTC-USDT-SWAP","oiCcy":"2000","oiUsd":"100000000"}]}`))
+		case "/api/v5/public/funding-rate":
+			if inst == "BTC-USD-SWAP" {
+				_, _ = w.Write([]byte(`{"code":"0","data":[{"instId":"BTC-USD-SWAP","fundingRate":"0.0002","fundingTime":"1760659200000","nextFundingTime":"1760688000000"}]}`))
+				return
+			}
+			_, _ = w.Write([]byte(`{"code":"0","data":[{"instId":"BTC-USDT-SWAP","fundingRate":"0.0001","fundingTime":"1760659200000","nextFundingTime":"1760688000000","premium":"-0.0004"}]}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	ad := newOKXAdapter()
+	ad.baseURL = srv.URL
+	got, code := ad.Fetch(context.Background())
+	if code != "" {
+		t.Fatalf("Fetch code = %q", code)
+	}
+	if got.OIUSD == nil || math.Abs(*got.OIUSD-150_000_000) > 1 {
+		t.Fatalf("OIUSD = %v, want 150M", got.OIUSD)
+	}
+	if got.PremiumPct == nil || math.Abs(*got.PremiumPct-(-0.04)) > 1e-6 {
+		t.Fatalf("PremiumPct = %v, want -0.04", got.PremiumPct)
+	}
+	wantAPR := (100e6*fundingAPR(0.0001, 8.0) + 50e6*fundingAPR(0.0002, 8.0)) / 150e6
+	if got.FundingAPRPct == nil || math.Abs(*got.FundingAPRPct-wantAPR) > 1e-6 {
+		t.Fatalf("FundingAPRPct = %v, want %.4f", got.FundingAPRPct, wantAPR)
+	}
+}
+
+func TestCoinbaseCDEMultiContractAndIndexPrice(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"products":[
+			{"product_id":"BIP-20DEC30-CDE","price":"50100","volume_24h":"10000","future_product_details":{"contract_root_unit":"BTC","contract_size":"0.01","open_interest":"200000","funding_rate":"0.00001","funding_interval":"3600s","index_price":"50000"}},
+			{"product_id":"BIT-24DEC26-CDE","price":"50200","volume_24h":"5000","future_product_details":{"contract_root_unit":"BTC","contract_size":"0.01","open_interest":"100000"}},
+			{"product_id":"ETP-20DEC30-CDE","price":"2000","volume_24h":"99999","future_product_details":{"contract_root_unit":"ETH","contract_size":"0.1","open_interest":"99999"}}
+		]}`))
+	}))
+	defer srv.Close()
+
+	ad := newCoinbaseAdapter()
+	ad.cdeProductsURL = srv.URL
+	got, code := ad.Fetch(context.Background())
+	if code != "" {
+		t.Fatalf("Fetch code = %q", code)
+	}
+	if got.CDEOIBTC == nil || math.Abs(*got.CDEOIBTC-3000) > 1e-6 {
+		t.Fatalf("CDEOIBTC = %v, want 3000", got.CDEOIBTC)
+	}
+	if got.PerpOIUSD == nil || math.Abs(*got.PerpOIUSD-100_200_000) > 1 {
+		t.Fatalf("PerpOIUSD = %v, want 100200000 (BIP perp only, excluding BIT dated)", got.PerpOIUSD)
+	}
+	if got.PremiumPct == nil || math.Abs(*got.PremiumPct-0.2) > 1e-6 {
+		t.Fatalf("PremiumPct = %v, want 0.2", got.PremiumPct)
 	}
 }

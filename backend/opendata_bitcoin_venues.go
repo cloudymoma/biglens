@@ -15,10 +15,9 @@ import (
 var (
 	btcBinanceFapiBaseURL   = "https://fapi.binance.com"
 	btcBinanceDapiBaseURL   = "https://dapi.binance.com"
-	btcOKXBaseURL           = "https://www.okx.com"
-	btcCoinbaseINTXPerpURL  = "https://api.international.coinbase.com/api/v1/instruments/BTC-PERP"
-	btcCoinbaseCDEBIPURL    = "https://api.coinbase.com/api/v3/brokerage/market/products/BIP-20DEC30-CDE"
-	btcKrakenFuturesTickURL = "https://futures.kraken.com/derivatives/api/v3/tickers"
+	btcOKXBaseURL             = "https://www.okx.com"
+	btcCoinbaseCDEProductsURL = "https://api.coinbase.com/api/v3/brokerage/market/products?product_type=FUTURE"
+	btcKrakenFuturesTickURL   = "https://futures.kraken.com/derivatives/api/v3/tickers"
 	btcHyperliquidInfoURL   = "https://api.hyperliquid.xyz/info"
 	btcDeribitBaseURL       = "https://www.deribit.com/api/v2"
 )
@@ -106,8 +105,9 @@ type btcVenueDeriv struct {
 	CDEOIBTC           *float64
 	CDEOIUSD           *float64
 
-	BasisPoints []BtcBasisPoint
-	DVOLSeries  []BtcDVOLPoint
+	BasisPoints    []BtcBasisPoint
+	DVOLSeries     []BtcDVOLPoint
+	PartialWarning string
 }
 
 func (d btcVenueDeriv) toVenueRow(sources []SourceStatus) BtcVenueRow {
@@ -303,6 +303,55 @@ func (a *binanceAdapter) Fetch(ctx context.Context) (btcVenueDeriv, string) {
 	totalOIUSD := usdmOIUSD
 	totalOIBTC := usdmOIBTC
 
+	// Best-effort USD-M BTCUSDC perpetual (symbol-checked to avoid double-counting path-only mocks).
+	var uTicker struct {
+		Symbol      string `json:"symbol"`
+		LastPrice   string `json:"lastPrice"`
+		QuoteVolume string `json:"quoteVolume"`
+	}
+	var uOI struct {
+		Symbol       string `json:"symbol"`
+		OpenInterest string `json:"openInterest"`
+	}
+	var uPrem struct {
+		Symbol          string `json:"symbol"`
+		MarkPrice       string `json:"markPrice"`
+		LastFundingRate string `json:"lastFundingRate"`
+	}
+	if btcGetJSON(ctx, fapi+"/fapi/v1/ticker/24hr?symbol=BTCUSDC", btcDefaultMaxBody, &uTicker) == "" &&
+		strings.EqualFold(uTicker.Symbol, "BTCUSDC") &&
+		btcGetJSON(ctx, fapi+"/fapi/v1/openInterest?symbol=BTCUSDC", btcDefaultMaxBody, &uOI) == "" &&
+		strings.EqualFold(uOI.Symbol, "BTCUSDC") {
+		_ = btcGetJSON(ctx, fapi+"/fapi/v1/premiumIndex?symbol=BTCUSDC", btcDefaultMaxBody, &uPrem)
+		uMark, _ := parseBtcFloat(uPrem.MarkPrice)
+		if uMark <= 0 {
+			uMark, _ = parseBtcFloat(uTicker.LastPrice)
+		}
+		if uMark <= 0 {
+			uMark = mark
+		}
+		if uv, ok := parseBtcFloat(uTicker.QuoteVolume); ok && uv > 0 {
+			totalVolUSD += uv
+			out.USDMVol24hUSD = btcFloatPtr(*out.USDMVol24hUSD + uv)
+		}
+		if uoiBTC, ok := parseBtcFloat(uOI.OpenInterest); ok && uoiBTC > 0 && uMark > 0 {
+			uoiUSD := uoiBTC * uMark
+			totalOIBTC += uoiBTC
+			totalOIUSD += uoiUSD
+			out.USDMOIBTC = btcFloatPtr(*out.USDMOIBTC + uoiBTC)
+			out.USDMOIUSD = btcFloatPtr(*out.USDMOIUSD + uoiUSD)
+			if strings.EqualFold(uPrem.Symbol, "BTCUSDC") {
+				if uRate, okR := parseBtcFloat(uPrem.LastFundingRate); okR && out.FundingAPRPct != nil && out.PerpOIUSD != nil {
+					prevOI := *out.PerpOIUSD
+					newOI := prevOI + uoiUSD
+					out.FundingAPRPct = btcFloatPtr((*out.FundingAPRPct*prevOI + fundingAPR(uRate, 8.0)*uoiUSD) / newOI)
+					out.Funding8hPct = btcFloatPtr((*out.Funding8hPct*prevOI + (uRate*100.0)*uoiUSD) / newOI)
+					out.PerpOIUSD = btcFloatPtr(newOI)
+				}
+			}
+		}
+	}
+
 	// COIN-M BTCUSD_PERP ($100 contract size)
 	var dTickers []struct {
 		Volume string `json:"volume"`
@@ -316,6 +365,8 @@ func (a *binanceAdapter) Fetch(ctx context.Context) (btcVenueDeriv, string) {
 	} else if code == "geo_blocked" {
 		a.markGeoBlocked(ctx, now)
 		return out, "geo_blocked"
+	} else if code != "" && out.PartialWarning == "" {
+		out.PartialWarning = "coinm_" + code
 	}
 
 	var dOI struct {
@@ -333,6 +384,8 @@ func (a *binanceAdapter) Fetch(ctx context.Context) (btcVenueDeriv, string) {
 	} else if code == "geo_blocked" {
 		a.markGeoBlocked(ctx, now)
 		return out, "geo_blocked"
+	} else if code != "" && out.PartialWarning == "" {
+		out.PartialWarning = "coinm_" + code
 	}
 
 	out.Deriv24hUSD = btcFloatPtr(totalVolUSD)
@@ -413,6 +466,7 @@ func (a *okxAdapter) Fetch(ctx context.Context) (btcVenueDeriv, string) {
 			FundingRate     string `json:"fundingRate"`
 			FundingTime     string `json:"fundingTime"`
 			NextFundingTime string `json:"nextFundingTime"`
+			Premium         string `json:"premium"`
 		} `json:"data"`
 	}
 	if code := btcGetJSON(ctx, base+"/api/v5/public/funding-rate?instId=BTC-USDT-SWAP", btcDefaultMaxBody, &fundResp); code != "" {
@@ -456,6 +510,77 @@ func (a *okxAdapter) Fetch(ctx context.Context) (btcVenueDeriv, string) {
 	if rate, ok := parseBtcFloat(fundResp.Data[0].FundingRate); ok {
 		out.Funding8hPct = btcFloatPtr(rate * (8.0 / intervalHours) * 100.0)
 		out.FundingAPRPct = btcFloatPtr(fundingAPR(rate, intervalHours))
+	}
+	if prem, ok := parseBtcFloat(fundResp.Data[0].Premium); ok {
+		out.PremiumPct = btcFloatPtr(prem * 100.0)
+	}
+
+	// Best-effort inverse perpetual BTC-USD-SWAP (instId-checked so path-only mocks don't double-count).
+	var invTk struct {
+		Code string `json:"code"`
+		Data []struct {
+			InstID    string `json:"instId"`
+			Last      string `json:"last"`
+			VolCcy24h string `json:"volCcy24h"`
+		} `json:"data"`
+	}
+	var invOI struct {
+		Code string `json:"code"`
+		Data []struct {
+			InstID string `json:"instId"`
+			OICcy  string `json:"oiCcy"`
+			OIUsd  string `json:"oiUsd"`
+		} `json:"data"`
+	}
+	var invFund struct {
+		Code string `json:"code"`
+		Data []struct {
+			InstID          string `json:"instId"`
+			FundingRate     string `json:"fundingRate"`
+			FundingTime     string `json:"fundingTime"`
+			NextFundingTime string `json:"nextFundingTime"`
+		} `json:"data"`
+	}
+	if btcGetJSON(ctx, base+"/api/v5/market/ticker?instId=BTC-USD-SWAP", btcDefaultMaxBody, &invTk) == "" &&
+		okxEnvelopeErrCode(invTk.Code) == "" && len(invTk.Data) > 0 &&
+		strings.EqualFold(invTk.Data[0].InstID, "BTC-USD-SWAP") &&
+		btcGetJSON(ctx, base+"/api/v5/public/open-interest?instType=SWAP&instId=BTC-USD-SWAP", btcDefaultMaxBody, &invOI) == "" &&
+		okxEnvelopeErrCode(invOI.Code) == "" && len(invOI.Data) > 0 &&
+		strings.EqualFold(invOI.Data[0].InstID, "BTC-USD-SWAP") {
+		invPx, _ := parseBtcFloat(invTk.Data[0].Last)
+		if invPx <= 0 {
+			invPx = mark
+		}
+		if invVolBTC, ok := parseBtcFloat(invTk.Data[0].VolCcy24h); ok && invVolBTC > 0 {
+			out.Deriv24hUSD = btcFloatPtr(*out.Deriv24hUSD + invVolBTC*invPx)
+		}
+		if invOIUSD, ok := parseBtcFloat(invOI.Data[0].OIUsd); ok && invOIUSD > 0 {
+			invOIBTC, okB := parseBtcFloat(invOI.Data[0].OICcy)
+			if !okB || invOIBTC <= 0 {
+				invOIBTC = invOIUSD / invPx
+			}
+			out.OIUSD = btcFloatPtr(*out.OIUSD + invOIUSD)
+			out.OIBTC = btcFloatPtr(*out.OIBTC + invOIBTC)
+			if btcGetJSON(ctx, base+"/api/v5/public/funding-rate?instId=BTC-USD-SWAP", btcDefaultMaxBody, &invFund) == "" &&
+				okxEnvelopeErrCode(invFund.Code) == "" && len(invFund.Data) > 0 &&
+				strings.EqualFold(invFund.Data[0].InstID, "BTC-USD-SWAP") {
+				if rInv, okR := parseBtcFloat(invFund.Data[0].FundingRate); okR && out.FundingAPRPct != nil && out.PerpOIUSD != nil {
+					invH := 8.0
+					if ft2, e1 := strconv.ParseInt(strings.TrimSpace(invFund.Data[0].FundingTime), 10, 64); e1 == nil {
+						if nft2, e2 := strconv.ParseInt(strings.TrimSpace(invFund.Data[0].NextFundingTime), 10, 64); e2 == nil && nft2 > ft2 {
+							if h := float64(nft2-ft2) / 3_600_000.0; h >= 1 && h <= 24 {
+								invH = h
+							}
+						}
+					}
+					prevOI := *out.PerpOIUSD
+					newOI := prevOI + invOIUSD
+					out.FundingAPRPct = btcFloatPtr((*out.FundingAPRPct*prevOI + fundingAPR(rInv, invH)*invOIUSD) / newOI)
+					out.Funding8hPct = btcFloatPtr((*out.Funding8hPct*prevOI + (rInv*(8.0/invH)*100.0)*invOIUSD) / newOI)
+					out.PerpOIUSD = btcFloatPtr(newOI)
+				}
+			}
+		}
 	}
 	return out, ""
 }
@@ -506,151 +631,129 @@ func fetchOKXRubikHistory(ctx context.Context, baseURL string) ([]BtcOKXRubikPoi
 }
 
 // -----------------------------------------------------------------------------
-// 3. Coinbase adapter (INTX BTC-PERP + US CDE BIP-20DEC30-CDE)
+// 3. Coinbase adapter (US CDE BTC futures & perpetual-style contracts)
 // -----------------------------------------------------------------------------
 
 type coinbaseAdapter struct {
-	intxURL string
-	cdeURL  string
+	cdeProductsURL string
 }
 
 func newCoinbaseAdapter() *coinbaseAdapter {
-	return &coinbaseAdapter{
-		intxURL: btcCoinbaseINTXPerpURL,
-		cdeURL:  btcCoinbaseCDEBIPURL,
-	}
+	return &coinbaseAdapter{cdeProductsURL: btcCoinbaseCDEProductsURL}
 }
 
 func (a *coinbaseAdapter) ID() string { return "coinbase" }
 
+type cbCDEProduct struct {
+	ProductID            string `json:"product_id"`
+	Price                string `json:"price"`
+	Volume24h            string `json:"volume_24h"`
+	FutureProductDetails struct {
+		ContractRootUnit string `json:"contract_root_unit"`
+		ContractSize     string `json:"contract_size"`
+		OpenInterest     string `json:"open_interest"`
+		FundingRate      string `json:"funding_rate"`
+		FundingInterval  string `json:"funding_interval"`
+		IndexPrice       string `json:"index_price"`
+	} `json:"future_product_details"`
+}
+
 func (a *coinbaseAdapter) Fetch(ctx context.Context) (btcVenueDeriv, string) {
 	out := btcVenueDeriv{Venue: "coinbase", Kind: "cex_us", IntervalHours: 1}
-	intxURL := a.intxURL
-	if intxURL == "" {
-		intxURL = btcCoinbaseINTXPerpURL
+	u := a.cdeProductsURL
+	if u == "" {
+		u = btcCoinbaseCDEProductsURL
 	}
-	cdeURL := a.cdeURL
-	if cdeURL == "" {
-		cdeURL = btcCoinbaseCDEBIPURL
+	var resp struct {
+		Products []cbCDEProduct `json:"products"`
+		cbCDEProduct
 	}
-
-	var intxRaw struct {
-		OpenInterest string `json:"open_interest"`
-		Notional24hr string `json:"notional_24hr"`
-		Qty24hr      string `json:"qty_24hr"`
-		Quote        struct {
-			MarkPrice        string `json:"mark_price"`
-			IndexPrice       string `json:"index_price"`
-			PredictedFunding string `json:"predicted_funding"`
-		} `json:"quote"`
+	if code := btcGetJSON(ctx, u, btcDefaultMaxBody, &resp); code != "" {
+		return out, code
 	}
-	intxCode := btcGetJSON(ctx, intxURL, btcDefaultMaxBody, &intxRaw)
-
-	var cdeRaw struct {
-		ProductID            string `json:"product_id"`
-		Price                string `json:"price"`
-		Volume24h            string `json:"volume_24h"`
-		FutureProductDetails struct {
-			ContractSize    string `json:"contract_size"`
-			OpenInterest    string `json:"open_interest"`
-			FundingRate     string `json:"funding_rate"`
-			FundingInterval string `json:"funding_interval"`
-		} `json:"future_product_details"`
-	}
-	cdeCode := btcGetJSON(ctx, cdeURL, btcDefaultMaxBody, &cdeRaw)
-
-	if intxCode != "" && cdeCode != "" {
-		return out, cdeCode
+	products := resp.Products
+	if len(products) == 0 && resp.ProductID != "" {
+		products = []cbCDEProduct{resp.cbCDEProduct}
 	}
 
-	var totalOIBTC, totalOIUSD float64
-	var hasOI bool
-	var totalVolUSD float64
-	var hasVol bool
-
-	if intxCode == "" {
-		mark, _ := parseBtcFloat(intxRaw.Quote.MarkPrice)
-		idxPx, _ := parseBtcFloat(intxRaw.Quote.IndexPrice)
-		if mark > 0 {
-			out.MarkPrice = mark
+	var (
+		totalOIBTC, totalOIUSD, totalVolUSD float64
+		hasOI, hasVol                       bool
+		fundSumAPR, fundSum8h, fundOI       float64
+	)
+	for _, p := range products {
+		root := strings.ToUpper(strings.TrimSpace(p.FutureProductDetails.ContractRootUnit))
+		if root != "BTC" {
+			continue
 		}
-		if idxPx > 0 {
-			out.IndexPrice = idxPx
-		}
-		if oiBTC, ok := parseBtcFloat(intxRaw.OpenInterest); ok && oiBTC >= 0 && mark > 0 {
-			oiUSD := oiBTC * mark
-			out.INTXOIBTC = btcFloatPtr(oiBTC)
-			out.INTXOIUSD = btcFloatPtr(oiUSD)
-			totalOIBTC += oiBTC
-			totalOIUSD += oiUSD
-			hasOI = true
-		}
-		// Never substitute avg_daily_notional when notional_24hr is 0.
-		if notional, ok := parseBtcFloat(intxRaw.Notional24hr); ok && notional > 0 {
-			out.INTXNotional24hUSD = btcFloatPtr(notional)
-			totalVolUSD += notional
-			hasVol = true
-		}
-	}
-
-	if cdeCode == "" {
-		px, _ := parseBtcFloat(cdeRaw.Price)
-		if px <= 0 {
-			px = out.MarkPrice
-		} else if out.MarkPrice <= 0 {
+		px, _ := parseBtcFloat(p.Price)
+		if px > 0 && out.MarkPrice <= 0 {
 			out.MarkPrice = px
 		}
-		contractSize, okSize := parseBtcFloat(cdeRaw.FutureProductDetails.ContractSize)
-		if !okSize || contractSize <= 0 {
-			contractSize = btcDefaultCDESizeBTC
-		}
-		if oiContracts, ok := parseBtcFloat(cdeRaw.FutureProductDetails.OpenInterest); ok && oiContracts >= 0 {
-			cdeOIBTC := oiContracts * contractSize
-			out.CDEOIBTC = btcFloatPtr(cdeOIBTC)
-			totalOIBTC += cdeOIBTC
-			hasOI = true
+		if idx, ok := parseBtcFloat(p.FutureProductDetails.IndexPrice); ok && idx > 0 && out.IndexPrice <= 0 {
+			out.IndexPrice = idx
 			if px > 0 {
-				cdeOIUSD := cdeOIBTC * px
-				out.CDEOIUSD = btcFloatPtr(cdeOIUSD)
-				totalOIUSD += cdeOIUSD
+				out.MarkPrice = px
 			}
 		}
-		if volContracts, ok := parseBtcFloat(cdeRaw.Volume24h); ok && volContracts > 0 && px > 0 {
-			cdeVolUSD := volContracts * contractSize * px
-			out.CDEVol24hUSD = btcFloatPtr(cdeVolUSD)
-			totalVolUSD += cdeVolUSD
+		sz, okSz := parseBtcFloat(p.FutureProductDetails.ContractSize)
+		if !okSz || sz <= 0 {
+			sz = btcDefaultCDESizeBTC
+		}
+		var prodOIUSD float64
+		if oiC, ok := parseBtcFloat(p.FutureProductDetails.OpenInterest); ok && oiC >= 0 {
+			oiBTC := oiC * sz
+			totalOIBTC += oiBTC
+			hasOI = true
+			refPx := px
+			if refPx <= 0 {
+				refPx = out.MarkPrice
+			}
+			if refPx > 0 {
+				prodOIUSD = oiBTC * refPx
+				totalOIUSD += prodOIUSD
+			}
+		}
+		if volC, ok := parseBtcFloat(p.Volume24h); ok && volC > 0 && px > 0 {
+			totalVolUSD += volC * sz * px
 			hasVol = true
 		}
-		intervalHours := parseCoinbaseFundingIntervalHours(cdeRaw.FutureProductDetails.FundingInterval)
-		out.IntervalHours = intervalHours
-		if rate, ok := parseBtcFloat(cdeRaw.FutureProductDetails.FundingRate); ok {
-			out.Funding8hPct = btcFloatPtr(rate * (8.0 / intervalHours) * 100.0)
-			out.FundingAPRPct = btcFloatPtr(fundingAPR(rate, intervalHours))
-			if out.CDEOIUSD != nil && *out.CDEOIUSD > 0 {
-				out.PerpOIUSD = out.CDEOIUSD
+		if rate, ok := parseBtcFloat(p.FutureProductDetails.FundingRate); ok {
+			ih := parseCoinbaseFundingIntervalHours(p.FutureProductDetails.FundingInterval)
+			out.IntervalHours = ih
+			apr := fundingAPR(rate, ih)
+			f8h := rate * (8.0 / ih) * 100.0
+			if prodOIUSD > 0 {
+				fundSumAPR += apr * prodOIUSD
+				fundSum8h += f8h * prodOIUSD
+				fundOI += prodOIUSD
+			} else if out.FundingAPRPct == nil {
+				out.Funding8hPct = btcFloatPtr(f8h)
+				out.FundingAPRPct = btcFloatPtr(apr)
 			}
 		}
 	}
-
-	if out.FundingAPRPct == nil && intxCode == "" {
-		if rate, ok := parseBtcFloat(intxRaw.Quote.PredictedFunding); ok {
-			out.Funding8hPct = btcFloatPtr(rate * 8.0 * 100.0)
-			out.FundingAPRPct = btcFloatPtr(fundingAPR(rate, 1.0))
-			if out.INTXOIUSD != nil && *out.INTXOIUSD > 0 {
-				out.PerpOIUSD = out.INTXOIUSD
-			}
-		}
+	if !hasOI && !hasVol && out.FundingAPRPct == nil {
+		return out, "bad_response"
+	}
+	if fundOI > 0 {
+		out.PerpOIUSD = btcFloatPtr(fundOI)
+		out.FundingAPRPct = btcFloatPtr(fundSumAPR / fundOI)
+		out.Funding8hPct = btcFloatPtr(fundSum8h / fundOI)
 	}
 	if out.MarkPrice > 0 && out.IndexPrice > 0 {
 		out.PremiumPct = btcFloatPtr((out.MarkPrice/out.IndexPrice - 1.0) * 100.0)
 	}
 	if hasOI {
+		out.CDEOIBTC = btcFloatPtr(totalOIBTC)
 		out.OIBTC = btcFloatPtr(totalOIBTC)
 		if totalOIUSD > 0 {
+			out.CDEOIUSD = btcFloatPtr(totalOIUSD)
 			out.OIUSD = btcFloatPtr(totalOIUSD)
 		}
 	}
 	if hasVol {
+		out.CDEVol24hUSD = btcFloatPtr(totalVolUSD)
 		out.Deriv24hUSD = btcFloatPtr(totalVolUSD)
 	}
 	return out, ""
@@ -984,7 +1087,9 @@ func (a *deribitAdapter) Fetch(ctx context.Context) (btcVenueDeriv, string) {
 
 	totalVolUSD := r.Stats.VolumeUSD
 	totalOIUSD := r.OpenInterest
-	out.PerpOIUSD = btcFloatPtr(r.OpenInterest)
+	perpOIUSD := r.OpenInterest
+	fundWeightedAPR := fundingAPR(r.Funding8h, 8.0) * r.OpenInterest
+	fundWeighted8h := (r.Funding8h * 100.0) * r.OpenInterest
 
 	var bookResp struct {
 		Result []struct {
@@ -1033,6 +1138,37 @@ func (a *deribitAdapter) Fetch(ctx context.Context) (btcVenueDeriv, string) {
 				Volume24hUSD: item.VolumeUSD,
 			})
 		}
+	}
+
+	var usdcBookResp struct {
+		Result []struct {
+			InstrumentName string   `json:"instrument_name"`
+			MarkPrice      float64  `json:"mark_price"`
+			OpenInterest   float64  `json:"open_interest"`
+			VolumeUSD      float64  `json:"volume_usd"`
+			Funding8h      *float64 `json:"funding_8h"`
+		} `json:"result"`
+	}
+	if code := btcGetJSON(ctx, base+"/public/get_book_summary_by_currency?currency=USDC&kind=future", btcDefaultMaxBody, &usdcBookResp); code == "" {
+		for _, item := range usdcBookResp.Result {
+			name := strings.ToUpper(strings.TrimSpace(item.InstrumentName))
+			if !strings.HasPrefix(name, "BTC_USDC-") || item.MarkPrice <= 0 {
+				continue
+			}
+			itemOIUSD := item.OpenInterest * item.MarkPrice
+			totalOIUSD += itemOIUSD
+			totalVolUSD += item.VolumeUSD
+			if name == "BTC_USDC-PERPETUAL" && item.Funding8h != nil && itemOIUSD > 0 {
+				perpOIUSD += itemOIUSD
+				fundWeightedAPR += fundingAPR(*item.Funding8h, 8.0) * itemOIUSD
+				fundWeighted8h += (*item.Funding8h * 100.0) * itemOIUSD
+			}
+		}
+	}
+	if perpOIUSD > 0 {
+		out.PerpOIUSD = btcFloatPtr(perpOIUSD)
+		out.FundingAPRPct = btcFloatPtr(fundWeightedAPR / perpOIUSD)
+		out.Funding8hPct = btcFloatPtr(fundWeighted8h / perpOIUSD)
 	}
 
 	out.Deriv24hUSD = btcFloatPtr(totalVolUSD)

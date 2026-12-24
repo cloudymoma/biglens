@@ -226,8 +226,7 @@ func stubAllBtcUpstreams(t *testing.T, url string) {
 	origFapi := btcBinanceFapiBaseURL
 	origDapi := btcBinanceDapiBaseURL
 	origOKX := btcOKXBaseURL
-	origINTX := btcCoinbaseINTXPerpURL
-	origCDE := btcCoinbaseCDEBIPURL
+	origCDE := btcCoinbaseCDEProductsURL
 	origKraken := btcKrakenFuturesTickURL
 	origHL := btcHyperliquidInfoURL
 	origDeribit := btcDeribitBaseURL
@@ -247,8 +246,7 @@ func stubAllBtcUpstreams(t *testing.T, url string) {
 		btcBinanceFapiBaseURL = origFapi
 		btcBinanceDapiBaseURL = origDapi
 		btcOKXBaseURL = origOKX
-		btcCoinbaseINTXPerpURL = origINTX
-		btcCoinbaseCDEBIPURL = origCDE
+		btcCoinbaseCDEProductsURL = origCDE
 		btcKrakenFuturesTickURL = origKraken
 		btcHyperliquidInfoURL = origHL
 		btcDeribitBaseURL = origDeribit
@@ -269,8 +267,7 @@ func stubAllBtcUpstreams(t *testing.T, url string) {
 	btcBinanceFapiBaseURL = url
 	btcBinanceDapiBaseURL = url
 	btcOKXBaseURL = url
-	btcCoinbaseINTXPerpURL = url
-	btcCoinbaseCDEBIPURL = url
+	btcCoinbaseCDEProductsURL = url
 	btcKrakenFuturesTickURL = url
 	btcHyperliquidInfoURL = url
 	btcDeribitBaseURL = url
