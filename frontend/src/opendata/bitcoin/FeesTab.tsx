@@ -575,7 +575,7 @@ export default function FeesTab({
               </HelpTip>
             </span>
           }
-          note="mempool.space"
+          note={period === '24h' ? 'mempool.space · 1w minimum window' : `mempool.space · ${period}`}
         >
           {feesData && feesData.block_fee_rates.length > 0 ? (
             <ReactECharts option={blockFeeRatesOption} style={{ height: 280 }} notMerge />

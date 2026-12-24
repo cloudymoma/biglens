@@ -31,6 +31,20 @@ const GEO_NAME_OVERRIDES: Record<string, string> = {
   CI: 'Ivory Coast',
   BA: 'Bosnia and Herzegovina',
   MK: 'Macedonia',
+  CN: 'China',
+  RS: 'Republic of Serbia',
+  BS: 'The Bahamas',
+  SZ: 'Swaziland',
+  TL: 'East Timor',
+  GW: 'Guinea Bissau',
+  PS: 'West Bank',
+  XK: 'Kosovo',
+  AE: 'United Arab Emirates',
+  TH: 'Thailand',
+  HU: 'Hungary',
+  SI: 'Slovenia',
+  SK: 'Slovakia',
+  MT: 'Malta',
 };
 
 export default function NodeMap({ countries, clearnetTotal }: NodeMapProps) {
@@ -96,8 +110,11 @@ export default function NodeMap({ countries, clearnetTotal }: NodeMapProps) {
                 trigger: 'item',
                 ...CHART_TOOLTIP,
                 formatter: (p: { name?: string; value?: number; data?: { code?: string; sharePct?: number } }) => {
+                  if (!p.data) {
+                    return `<div class="text-xs"><div class="font-semibold">${escapeHtml(p.name ?? 'Unknown')}</div><div class="text-zinc-400">No clearnet nodes reported</div></div>`;
+                  }
                   const val = typeof p.value === 'number' && !Number.isNaN(p.value) ? p.value : 0;
-                  const share = p.data?.sharePct ?? (clearnetTotal > 0 ? (val / clearnetTotal) * 100 : 0);
+                  const share = p.data.sharePct ?? (clearnetTotal > 0 ? (val / clearnetTotal) * 100 : 0);
                   return `<div class="text-xs"><div class="font-semibold">${escapeHtml(p.name ?? 'Unknown')}</div><div>${val.toLocaleString()} clearnet nodes (${share.toFixed(1)}%)</div></div>`;
                 },
               },
@@ -166,6 +183,9 @@ export default function NodeMap({ countries, clearnetTotal }: NodeMapProps) {
             ))}
           </tbody>
         </table>
+        <p className="mt-2 text-[10px] text-zinc-500">
+          Territories without world-map polygons (e.g., Singapore, Hong Kong) appear in the table.
+        </p>
       </div>
     </div>
   );

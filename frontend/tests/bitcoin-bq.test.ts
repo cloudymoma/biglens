@@ -245,4 +245,32 @@ test('BigQueryJobsPanel locks concurrent Run now dry-runs, BitcoinDashboard paus
   );
 });
 
+test('Wave 3 UI fixes: fmtBTCExact precision, 140 vB ticker, NodeMap overrides, scoped window selector, Fees 1w note', async () => {
+  const { fmtBTCExact, fmtBTCExactFromSats } = await import('../src/opendata/bitcoin/format.ts');
+  assert.equal(fmtBTCExactFromSats(2011660312500000, 4), '20,116,603.1250 BTC');
+  assert.equal(fmtBTCExact(20116603.12, 2), '20,116,603.12 BTC');
+  assert.equal(fmtBTCExact(null, 4), '—');
+
+  const tickerSrc = readBitcoinSrc('BitcoinTicker.tsx');
+  assert.ok(tickerSrc.includes('140 vB P2WPKH') && !tickerSrc.includes('141 vB'), 'BitcoinTicker must show 140 vB P2WPKH');
+
+  const nodeMapSrc = readBitcoinSrc('NodeMap.tsx');
+  assert.ok(
+    nodeMapSrc.includes("CN: 'China'") &&
+      nodeMapSrc.includes("RS: 'Republic of Serbia'") &&
+      nodeMapSrc.includes("AE: 'United Arab Emirates'") &&
+      nodeMapSrc.includes('No clearnet nodes reported'),
+    'NodeMap must map CN/RS/AE and avoid false 0% on unmapped polygons',
+  );
+
+  const dashSrc = readBitcoinSrc('BitcoinDashboard.tsx');
+  assert.ok(
+    dashSrc.includes("activeTab === 'holders' || (activeTab === 'fees' && bqControl.show)"),
+    'Global window selector must only render on tabs that consume days (D5)',
+  );
+
+  const feesSrc = readBitcoinSrc('FeesTab.tsx');
+  assert.ok(feesSrc.includes('1w minimum window'), 'FeesTab must note 1w minimum window when 24h selected');
+});
+
 

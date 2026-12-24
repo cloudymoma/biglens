@@ -11,7 +11,7 @@ import {
   fetchBitcoinOnchainHolders,
 } from './api';
 import { downloadCsv, fmtPct, fmtUSD } from '../common/format';
-import { fmtBTC, fmtBTCFromSats, fmtSats, satsToBTC } from './format';
+import { fmtBTC, fmtBTCExact, fmtBTCExactFromSats, fmtBTCFromSats, fmtSats, satsToBTC } from './format';
 import { usePolling } from '../common/usePolling';
 import type { BitcoinBigQueryControl } from './useBitcoinBigQuery';
 import type {
@@ -917,12 +917,12 @@ export default function HoldersTab({
                   )}
                 </div>
                 <div className="font-mono text-sm font-semibold text-zinc-100">
-                  {baseline?.available ? fmtBTCFromSats(baseline.baseline_sats, 4) : '—'}
+                  {baseline?.available ? fmtBTCExactFromSats(baseline.baseline_sats, 4) : '—'}
                 </div>
                 <div className="text-[11px] text-zinc-500">
                   {baseline?.available && baseline.expected_sats > 0 ? (
                     <>
-                      Expected: {fmtBTCFromSats(baseline.expected_sats, 4)} (Δ{' '}
+                      Expected: {fmtBTCExactFromSats(baseline.expected_sats, 4)} (Δ{' '}
                       {baseline.delta_pct != null ? `${baseline.delta_pct.toFixed(5)}%` : '0%'})
                     </>
                   ) : (
@@ -930,7 +930,7 @@ export default function HoldersTab({
                   )}
                   {baseline?.cm_sply_cur_btc != null && (
                     <span className="block text-zinc-500">
-                      Coin Metrics SplyCur: {fmtBTC(baseline.cm_sply_cur_btc, 2)}
+                      Coin Metrics SplyCur: {fmtBTCExact(baseline.cm_sply_cur_btc, 2)}
                     </span>
                   )}
                 </div>

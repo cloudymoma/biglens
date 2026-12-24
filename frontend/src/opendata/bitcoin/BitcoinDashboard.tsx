@@ -102,22 +102,24 @@ export default function BitcoinDashboard() {
             onToggle={() => setJobsPanelOpen(o => !o)}
           />
           <BigQuerySwitch control={bqControl} onOpenJobs={() => setJobsPanelOpen(true)} />
-          <div className="inline-flex rounded-lg border border-zinc-800 bg-zinc-900/80 p-0.5 text-xs">
-            {WINDOWS.map(w => (
-              <button
-                key={w.days}
-                type="button"
-                onClick={() => setDays(w.days)}
-                className={`rounded-md px-2.5 py-1 font-medium transition ${
-                  days === w.days
-                    ? 'bg-amber-500 text-zinc-950'
-                    : 'text-zinc-400 hover:text-zinc-200'
-                }`}
-              >
-                {w.label}
-              </button>
-            ))}
-          </div>
+          {(activeTab === 'holders' || (activeTab === 'fees' && bqControl.show)) && (
+            <div className="inline-flex rounded-lg border border-zinc-800 bg-zinc-900/80 p-0.5 text-xs">
+              {WINDOWS.map(w => (
+                <button
+                  key={w.days}
+                  type="button"
+                  onClick={() => setDays(w.days)}
+                  className={`rounded-md px-2.5 py-1 font-medium transition ${
+                    days === w.days
+                      ? 'bg-amber-500 text-zinc-950'
+                      : 'text-zinc-400 hover:text-zinc-200'
+                  }`}
+                >
+                  {w.label}
+                </button>
+              ))}
+            </div>
+          )}
           <button
             type="button"
             onClick={() => setRefreshTick(t => t + 1)}

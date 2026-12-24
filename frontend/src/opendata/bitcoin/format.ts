@@ -14,6 +14,19 @@ export const fmtBTCFromSats = (sats: number | null | undefined, decimals = 2): s
   return fmtBTC(sats / SATS_PER_BTC, decimals);
 };
 
+export const fmtBTCExact = (btc: number | null | undefined, decimals = 4): string => {
+  if (btc === null || btc === undefined || Number.isNaN(btc)) return '—';
+  return `${btc.toLocaleString('en-US', {
+    minimumFractionDigits: decimals,
+    maximumFractionDigits: decimals,
+  })} BTC`;
+};
+
+export const fmtBTCExactFromSats = (sats: number | null | undefined, decimals = 4): string => {
+  if (sats === null || sats === undefined || Number.isNaN(sats)) return '—';
+  return fmtBTCExact(sats / SATS_PER_BTC, decimals);
+};
+
 export const fmtSats = (sats: number | null | undefined): string => {
   if (sats === null || sats === undefined || Number.isNaN(sats)) return '—';
   return `${Math.round(sats).toLocaleString()} sats`;
