@@ -325,11 +325,12 @@ func TestCFTCBitcoinBugFixes(t *testing.T) {
 
 	// 2. Stale discontinued contracts from older report dates must not pollute current OI totals,
 	// and 1 BTC Coinbase contracts must be included in CDEOIBTC and TotalCMERegBTC.
+	const zeroPos = `,"dealer_positions_long_all":"0","dealer_positions_short_all":"0","asset_mgr_positions_long":"0","asset_mgr_positions_short":"0","lev_money_positions_long":"0","lev_money_positions_short":"0","other_rept_positions_long":"0","other_rept_positions_short":"0"`
 	payload := `[
-		{"market_and_exchange_names":"BITCOIN - CHICAGO MERCANTILE EXCHANGE","cftc_contract_market_code":"133741","report_date_as_yyyy_mm_dd":"2026-10-13T00:00:00.000","contract_units":"(CONTRACTS OF 5 BITCOIN)","open_interest_all":"100"},
-		{"market_and_exchange_names":"BITCOIN - COINBASE DERIVATIVES, LLC","cftc_contract_market_code":"133002","report_date_as_yyyy_mm_dd":"2026-10-13T00:00:00.000","contract_units":"(1 BITCOIN)","open_interest_all":"50"},
-		{"market_and_exchange_names":"BITCOIN NANO - COINBASE DERIVATIVES, LLC","cftc_contract_market_code":"133001","report_date_as_yyyy_mm_dd":"2026-10-13T00:00:00.000","contract_units":"(0.01 BITCOIN)","open_interest_all":"1000"},
-		{"market_and_exchange_names":"OLD DELISTED BITCOIN - CHICAGO MERCANTILE EXCHANGE","cftc_contract_market_code":"999741","report_date_as_yyyy_mm_dd":"2025-12-01T00:00:00.000","contract_units":"(CONTRACTS OF 5 BITCOIN)","open_interest_all":"9000"}
+		{"market_and_exchange_names":"BITCOIN - CHICAGO MERCANTILE EXCHANGE","cftc_contract_market_code":"133741","report_date_as_yyyy_mm_dd":"2026-10-13T00:00:00.000","contract_units":"(CONTRACTS OF 5 BITCOIN)","open_interest_all":"100"` + zeroPos + `},
+		{"market_and_exchange_names":"BITCOIN - COINBASE DERIVATIVES, LLC","cftc_contract_market_code":"133002","report_date_as_yyyy_mm_dd":"2026-10-13T00:00:00.000","contract_units":"(1 BITCOIN)","open_interest_all":"50"` + zeroPos + `},
+		{"market_and_exchange_names":"BITCOIN NANO - COINBASE DERIVATIVES, LLC","cftc_contract_market_code":"133001","report_date_as_yyyy_mm_dd":"2026-10-13T00:00:00.000","contract_units":"(0.01 BITCOIN)","open_interest_all":"1000"` + zeroPos + `},
+		{"market_and_exchange_names":"OLD DELISTED BITCOIN - CHICAGO MERCANTILE EXCHANGE","cftc_contract_market_code":"999741","report_date_as_yyyy_mm_dd":"2025-12-01T00:00:00.000","contract_units":"(CONTRACTS OF 5 BITCOIN)","open_interest_all":"9000"` + zeroPos + `}
 	]`
 	returnEmpty := true
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -391,12 +392,13 @@ func TestCFTCBitcoinLive2026Payload(t *testing.T) {
 	}
 
 	// Exact 2026-10-27 Socrata rows returned by upper(market_and_exchange_names) like '%BITCOIN%'.
+	const zeroPos = `,"dealer_positions_long_all":"0","dealer_positions_short_all":"0","asset_mgr_positions_long":"0","asset_mgr_positions_short":"0","lev_money_positions_long":"0","lev_money_positions_short":"0","other_rept_positions_long":"0","other_rept_positions_short":"0"`
 	livePayload := `[
-		{"market_and_exchange_names":"BITCOIN - CHICAGO MERCANTILE EXCHANGE","cftc_contract_market_code":"133741","report_date_as_yyyy_mm_dd":"2026-10-27T00:00:00.000","contract_units":"(5 Bitcoins)","open_interest_all":"20791"},
-		{"market_and_exchange_names":"MICRO BITCOIN - CHICAGO MERCANTILE EXCHANGE","cftc_contract_market_code":"133742","report_date_as_yyyy_mm_dd":"2026-10-27T00:00:00.000","contract_units":"(Bitcoin X $0.10)","open_interest_all":"30883"},
-		{"market_and_exchange_names":"Nano Bitcoin  - COINBASE DERIVATIVES, LLC","cftc_contract_market_code":"133LM1","report_date_as_yyyy_mm_dd":"2026-10-27T00:00:00.000","contract_units":"(1/100 X Bitcoin = $300)","open_interest_all":"121384"},
-		{"market_and_exchange_names":"NANO BITCOIN PERP STYLE - COINBASE DERIVATIVES, LLC","cftc_contract_market_code":"133LM4","report_date_as_yyyy_mm_dd":"2026-10-27T00:00:00.000","contract_units":"(1/100 X Bitcoin)","open_interest_all":"186914"},
-		{"market_and_exchange_names":"BITCOIN CASH PERP STYLE - COINBASE DERIVATIVES, LLC","cftc_contract_market_code":"133LM5","report_date_as_yyyy_mm_dd":"2026-10-27T00:00:00.000","contract_units":"(1 Bitcoin)","open_interest_all":"2522"}
+		{"market_and_exchange_names":"BITCOIN - CHICAGO MERCANTILE EXCHANGE","cftc_contract_market_code":"133741","report_date_as_yyyy_mm_dd":"2026-10-27T00:00:00.000","contract_units":"(5 Bitcoins)","open_interest_all":"20791"` + zeroPos + `},
+		{"market_and_exchange_names":"MICRO BITCOIN - CHICAGO MERCANTILE EXCHANGE","cftc_contract_market_code":"133742","report_date_as_yyyy_mm_dd":"2026-10-27T00:00:00.000","contract_units":"(Bitcoin X $0.10)","open_interest_all":"30883"` + zeroPos + `},
+		{"market_and_exchange_names":"Nano Bitcoin  - COINBASE DERIVATIVES, LLC","cftc_contract_market_code":"133LM1","report_date_as_yyyy_mm_dd":"2026-10-27T00:00:00.000","contract_units":"(1/100 X Bitcoin = $300)","open_interest_all":"121384"` + zeroPos + `},
+		{"market_and_exchange_names":"NANO BITCOIN PERP STYLE - COINBASE DERIVATIVES, LLC","cftc_contract_market_code":"133LM4","report_date_as_yyyy_mm_dd":"2026-10-27T00:00:00.000","contract_units":"(1/100 X Bitcoin)","open_interest_all":"186914"` + zeroPos + `},
+		{"market_and_exchange_names":"BITCOIN CASH PERP STYLE - COINBASE DERIVATIVES, LLC","cftc_contract_market_code":"133LM5","report_date_as_yyyy_mm_dd":"2026-10-27T00:00:00.000","contract_units":"(1 Bitcoin)","open_interest_all":"2522"` + zeroPos + `}
 	]`
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write([]byte(livePayload))

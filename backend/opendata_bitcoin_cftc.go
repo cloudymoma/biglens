@@ -61,12 +61,12 @@ type cftcRawTFFRow struct {
 	OpenInterestAll        string `json:"open_interest_all"`
 	DealerLong             string `json:"dealer_positions_long_all"`
 	DealerShort            string `json:"dealer_positions_short_all"`
-	AssetMgrLong           string `json:"asset_mgr_positions_long_all"`
-	AssetMgrShort          string `json:"asset_mgr_positions_short_all"`
-	LevMoneyLong           string `json:"lev_money_positions_long_all"`
-	LevMoneyShort          string `json:"lev_money_positions_short_all"`
-	OtherReptLong          string `json:"other_rept_positions_long_all"`
-	OtherReptShort         string `json:"other_rept_positions_short_all"`
+	AssetMgrLong           string `json:"asset_mgr_positions_long"`
+	AssetMgrShort          string `json:"asset_mgr_positions_short"`
+	LevMoneyLong           string `json:"lev_money_positions_long"`
+	LevMoneyShort          string `json:"lev_money_positions_short"`
+	OtherReptLong          string `json:"other_rept_positions_long"`
+	OtherReptShort         string `json:"other_rept_positions_short"`
 }
 
 func resolveCFTCContractSizeBTC(name, code, units string) (float64, bool) {
@@ -125,6 +125,7 @@ func fetchCFTCBitcoin(ctx context.Context, weeks int) (*BtcCFTCSummary, string) 
 	latestByMarket := make(map[string]BtcCFTCWeekPoint)
 	var cmeHistory []BtcCFTCWeekPoint
 	var asOfDate string
+	var missingPosRows int
 
 	for _, r := range rows {
 		sz, ok := resolveCFTCContractSizeBTC(r.MarketAndExchangeNames, r.ContractMarketCode, r.ContractUnits)
@@ -142,14 +143,18 @@ func fetchCFTCBitcoin(ctx context.Context, weeks int) (*BtcCFTCSummary, string) 
 		if !okOI {
 			continue
 		}
-		dLong, _ := parseBtcFloat(r.DealerLong)
-		dShort, _ := parseBtcFloat(r.DealerShort)
-		amLong, _ := parseBtcFloat(r.AssetMgrLong)
-		amShort, _ := parseBtcFloat(r.AssetMgrShort)
-		lfLong, _ := parseBtcFloat(r.LevMoneyLong)
-		lfShort, _ := parseBtcFloat(r.LevMoneyShort)
-		orLong, _ := parseBtcFloat(r.OtherReptLong)
-		orShort, _ := parseBtcFloat(r.OtherReptShort)
+		dLong, okDL := parseBtcFloat(r.DealerLong)
+		dShort, okDS := parseBtcFloat(r.DealerShort)
+		amLong, okAML := parseBtcFloat(r.AssetMgrLong)
+		amShort, okAMS := parseBtcFloat(r.AssetMgrShort)
+		lfLong, okLFL := parseBtcFloat(r.LevMoneyLong)
+		lfShort, okLFS := parseBtcFloat(r.LevMoneyShort)
+		orLong, okORL := parseBtcFloat(r.OtherReptLong)
+		orShort, okORS := parseBtcFloat(r.OtherReptShort)
+		if !okDL || !okDS || !okAML || !okAMS || !okLFL || !okLFS || !okORL || !okORS {
+			missingPosRows++
+			continue
+		}
 
 		pt := BtcCFTCWeekPoint{
 			ReportDate:             date,
@@ -177,6 +182,9 @@ func fetchCFTCBitcoin(ctx context.Context, weeks int) (*BtcCFTCSummary, string) 
 		}
 	}
 	if asOfDate == "" {
+		if missingPosRows > 0 {
+			return nil, "bad_response"
+		}
 		return nil, "empty_response"
 	}
 

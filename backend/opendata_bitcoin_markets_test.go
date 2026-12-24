@@ -750,3 +750,74 @@ func TestMarketsDeribitDVOLAndVRP(t *testing.T) {
 		t.Fatalf("btc_market_daily row = %+v, want DVOL=53.6 and non-nil VRP", rows)
 	}
 }
+
+func TestCFTCBitcoinLiveSocrataPositionFields(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`[
+			{
+				"market_and_exchange_names": "BITCOIN - CHICAGO MERCANTILE EXCHANGE",
+				"cftc_contract_market_code": "133741",
+				"report_date_as_yyyy_mm_dd": "2026-11-17T00:00:00.000",
+				"contract_units": "(5 Bitcoins)",
+				"open_interest_all": "19257",
+				"dealer_positions_long_all": "5008",
+				"dealer_positions_short_all": "5511",
+				"asset_mgr_positions_long": "3901",
+				"asset_mgr_positions_short": "1616",
+				"lev_money_positions_long": "6264",
+				"lev_money_positions_short": "7475",
+				"other_rept_positions_long": "98",
+				"other_rept_positions_short": "575"
+			}
+		]`))
+	}))
+	defer srv.Close()
+	orig := btcCFTCTFFBaseURL
+	btcCFTCTFFBaseURL = srv.URL
+	defer func() { btcCFTCTFFBaseURL = orig }()
+
+	got, code := fetchCFTCBitcoin(context.Background(), 52)
+	if code != "" || got == nil || len(got.CMEHistory) != 1 {
+		t.Fatalf("fetchCFTCBitcoin failed: code=%q got=%+v", code, got)
+	}
+	pt := got.CMEHistory[0]
+	if pt.AssetManagersNetBTC != 11425 {
+		t.Fatalf("AssetManagersNetBTC = %v, want 11425", pt.AssetManagersNetBTC)
+	}
+	if pt.LeveragedFundsNetBTC != -6055 {
+		t.Fatalf("LeveragedFundsNetBTC = %v, want -6055", pt.LeveragedFundsNetBTC)
+	}
+	if pt.DealersNetBTC != -2515 {
+		t.Fatalf("DealersNetBTC = %v, want -2515", pt.DealersNetBTC)
+	}
+	if pt.OtherReportablesNetBTC != -2385 {
+		t.Fatalf("OtherReportablesNetBTC = %v, want -2385", pt.OtherReportablesNetBTC)
+	}
+}
+
+func TestCFTCBitcoinRejectsEmptyPositionFields(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`[
+			{
+				"market_and_exchange_names": "BITCOIN - CHICAGO MERCANTILE EXCHANGE",
+				"cftc_contract_market_code": "133741",
+				"report_date_as_yyyy_mm_dd": "2026-11-17T00:00:00.000",
+				"contract_units": "(5 Bitcoins)",
+				"open_interest_all": "19257",
+				"dealer_positions_long_all": "5008",
+				"dealer_positions_short_all": "5511"
+			}
+		]`))
+	}))
+	defer srv.Close()
+	orig := btcCFTCTFFBaseURL
+	btcCFTCTFFBaseURL = srv.URL
+	defer func() { btcCFTCTFFBaseURL = orig }()
+
+	got, code := fetchCFTCBitcoin(context.Background(), 52)
+	if code != "bad_response" || got != nil {
+		t.Fatalf("expected bad_response on missing position fields, got code=%q got=%+v", code, got)
+	}
+}
