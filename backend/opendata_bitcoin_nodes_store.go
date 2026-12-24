@@ -209,15 +209,8 @@ func (ns *btcNodesSyncer) syncOnce(ctx context.Context) (retNodes *BtcNodes, ret
 				prev = persisted
 			}
 		}
-		if prev != nil && (len(prev.Countries) > 0 || len(prev.ASNs) > 0) {
-			dist.Countries = prev.Countries
-			dist.TotalASNs = prev.TotalASNs
-			dist.ASNs = prev.ASNs
-			dist.CloudShare = prev.CloudShare
-			dist.ASNNakamoto = prev.ASNNakamoto
-			dist.CountryNakamoto = prev.CountryNakamoto
-			dist.ASNHHI = prev.ASNHHI
-			dist.Unresolved = prev.Unresolved
+		if prev != nil {
+			dist = *prev
 		}
 	} else {
 		saveCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
@@ -318,10 +311,18 @@ func (ns *btcNodesSyncer) get(ctx context.Context, s *bitcoinService) (*BtcNodes
 		ns.mu.Lock()
 		bitErr := ns.lastBitErr
 		geoErr := ns.lastGeoErr
+		lastSync := ns.lastSync
 		ns.mu.Unlock()
+		age := ns.now().UTC().Sub(lastSync)
+		if !lastSync.IsZero() && age >= btcNodesRefreshInterval {
+			ns.touchAsync()
+		}
 		if bitErr != "" {
 			bitStatus.Status = "stale"
 			bitStatus.Error = bitErr
+		} else if !lastSync.IsZero() && age > 2*btcNodesRefreshInterval {
+			bitStatus.Status = "stale"
+			bitStatus.Error = "snapshot_stale"
 		} else {
 			bitStatus.Status = "ok"
 		}

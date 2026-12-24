@@ -298,3 +298,16 @@ func TestBtcHalvingAtEpochUses600sAfterCurrentRetarget(t *testing.T) {
 		t.Fatalf("EstAt offset = %.1fs (%s), want %.1fs", gotSec, *h.EstAt, wantSec)
 	}
 }
+
+func TestFoldMempoolStatsAcceptsVariableBucketLength(t *testing.T) {
+	vsizes := make([]float64, 41)
+	vsizes[0] = 1_000_000
+	vsizes[40] = 2_000_000
+	pt, err := foldMempoolStats("2026-11-24T00:00:00Z", vsizes)
+	if err != nil {
+		t.Fatalf("foldMempoolStats(len=41) error: %v", err)
+	}
+	if math.Abs(pt.Band0To1VMB-1.0) > 1e-6 || math.Abs(pt.Band50PlusVMB-2.0) > 1e-6 || math.Abs(pt.TotalVMB-3.0) > 1e-6 {
+		t.Fatalf("folded = %+v", pt)
+	}
+}

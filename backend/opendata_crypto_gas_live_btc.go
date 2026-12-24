@@ -128,6 +128,7 @@ func mempoolGetJSON(ctx context.Context, url string, dst any) error {
 	if err != nil {
 		return fmt.Errorf("mempool.space request: %w", err)
 	}
+	req.Header.Set("User-Agent", btcUserAgent)
 	resp, err := mempoolHTTPClient.Do(req)
 	if err != nil {
 		return fmt.Errorf("mempool.space fetch: %w", err)
@@ -136,7 +137,11 @@ func mempoolGetJSON(ctx context.Context, url string, dst any) error {
 	if resp.StatusCode != http.StatusOK {
 		return fmt.Errorf("mempool.space fetch %s: upstream status %d", url, resp.StatusCode)
 	}
-	if err := json.NewDecoder(resp.Body).Decode(dst); err != nil {
+	b, err := readCapped(resp.Body, btcDefaultMaxBody)
+	if err != nil {
+		return fmt.Errorf("mempool.space read %s: %w", url, err)
+	}
+	if err := json.Unmarshal(b, dst); err != nil {
 		return fmt.Errorf("mempool.space decode %s: %w", url, err)
 	}
 	return nil

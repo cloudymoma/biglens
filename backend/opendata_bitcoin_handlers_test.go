@@ -458,8 +458,11 @@ func TestFoldMempoolStats(t *testing.T) {
 }
 
 func TestFoldMempoolStatsLen(t *testing.T) {
-	if _, err := foldMempoolStats("2026-10-16T00:00:00Z", make([]float64, 38)); err == nil {
-		t.Fatal("expected error for 38-element vsizes slice")
+	if _, err := foldMempoolStats("2026-10-16T00:00:00Z", nil); err == nil {
+		t.Fatal("expected error for empty vsizes slice")
+	}
+	if _, err := foldMempoolStats("2026-10-16T00:00:00Z", make([]float64, 38)); err != nil {
+		t.Fatalf("expected variable-length non-empty vsizes slice to fold cleanly, got err: %v", err)
 	}
 }
 

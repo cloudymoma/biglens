@@ -137,6 +137,7 @@ type BtcNodes struct {
 	CountryNakamoto BtcConcentrationMetric `json:"country_nakamoto"`
 	ASNHHI          BtcConcentrationMetric `json:"asn_hhi"`
 	Unresolved      int64                  `json:"unresolved"`
+	ASNUnresolved   int64                  `json:"asn_unresolved,omitempty"`
 	Attribution     string                 `json:"attribution"`
 }
 

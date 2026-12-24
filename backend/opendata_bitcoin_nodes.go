@@ -201,11 +201,22 @@ func sortedNodeBuckets(counts map[string]int64, denom int64, maxItems int) []Btc
 		}
 		out = out[:maxItems]
 		if otherCount > 0 {
-			out = append(out, BtcNodeBucket{
-				Label:    "Other",
-				Count:    otherCount,
-				SharePct: float64(otherCount) / float64(denom) * 100.0,
-			})
+			merged := false
+			for i := range out {
+				if out[i].Label == "Other" {
+					out[i].Count += otherCount
+					out[i].SharePct = float64(out[i].Count) / float64(denom) * 100.0
+					merged = true
+					break
+				}
+			}
+			if !merged {
+				out = append(out, BtcNodeBucket{
+					Label:    "Other",
+					Count:    otherCount,
+					SharePct: float64(otherCount) / float64(denom) * 100.0,
+				})
+			}
 		}
 	}
 	return out
@@ -327,11 +338,17 @@ func computeNodeDistribution(agg btcNodeAgg, geoByIP map[netip.Addr]geoHit) BtcN
 	if denom > 0 {
 		cloudSharePct = float64(cloudCount) / float64(denom) * 100.0
 	}
+	asnUnresolved := max(int64(0), denom-asnResolved)
 	geoDenom := denom
 	geoCovPct := clearnetCovPct
+	countryDenom := countryResolved
+	asnDenom := asnResolved
+	var countryCovPct, asnCovPct float64
 	if len(geoByIP) == 0 {
-		geoDenom = 0
-		geoCovPct = 0
+		geoDenom, geoCovPct, countryDenom, asnDenom = 0, 0, 0, 0
+	} else if agg.Reachable > 0 {
+		countryCovPct = float64(countryResolved) / float64(agg.Reachable) * 100.0
+		asnCovPct = float64(asnResolved) / float64(agg.Reachable) * 100.0
 	}
 
 	return BtcNodes{
@@ -353,16 +370,16 @@ func computeNodeDistribution(agg btcNodeAgg, geoByIP map[netip.Addr]geoHit) BtcN
 		},
 		ASNNakamoto: BtcConcentrationMetric{
 			Value:       float64(nakamoto(asnShareMap, "Unknown")),
-			Denominator: geoDenom,
+			Denominator: asnDenom,
 			Unit:        "clearnet nodes",
-			CoveragePct: geoCovPct,
+			CoveragePct: asnCovPct,
 			Method:      "DB-IP ASN",
 		},
 		CountryNakamoto: BtcConcentrationMetric{
 			Value:       float64(nakamoto(countryShareMap, "Unknown")),
-			Denominator: geoDenom,
+			Denominator: countryDenom,
 			Unit:        "clearnet nodes",
-			CoveragePct: geoCovPct,
+			CoveragePct: countryCovPct,
 			Method:      "DB-IP country",
 		},
 		ASNHHI: BtcConcentrationMetric{
@@ -372,7 +389,8 @@ func computeNodeDistribution(agg btcNodeAgg, geoByIP map[netip.Addr]geoHit) BtcN
 			CoveragePct: geoCovPct,
 			Method:      "DB-IP ASN Σ(share%²)",
 		},
-		Unresolved:  unresolved,
-		Attribution: btcDBIPAttribution,
+		Unresolved:    unresolved,
+		ASNUnresolved: asnUnresolved,
+		Attribution:   btcDBIPAttribution,
 	}
 }

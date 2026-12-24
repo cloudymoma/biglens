@@ -249,23 +249,27 @@ func TestNodeConcentration(t *testing.T) {
 	}
 
 	// Principle 10: every concentration metric carries denominator, unit, coverage_pct, and method.
-	for name, m := range map[string]BtcConcentrationMetric{
-		"CloudShare":      dist.CloudShare,
-		"ASNNakamoto":     dist.ASNNakamoto,
-		"CountryNakamoto": dist.CountryNakamoto,
-		"ASNHHI":          dist.ASNHHI,
+	// CloudShare & ASNHHI cover all 103 clearnet nodes; ASNNakamoto & CountryNakamoto exclude Unknown (n=101).
+	for name, tc := range map[string]struct {
+		m     BtcConcentrationMetric
+		denom int64
+	}{
+		"CloudShare":      {dist.CloudShare, 103},
+		"ASNHHI":          {dist.ASNHHI, 103},
+		"ASNNakamoto":     {dist.ASNNakamoto, 101},
+		"CountryNakamoto": {dist.CountryNakamoto, 101},
 	} {
-		if m.Denominator != 103 {
-			t.Errorf("%s.Denominator = %d, want 103", name, m.Denominator)
+		if tc.m.Denominator != tc.denom {
+			t.Errorf("%s.Denominator = %d, want %d", name, tc.m.Denominator, tc.denom)
 		}
-		if m.Unit != "clearnet nodes" {
-			t.Errorf("%s.Unit = %q, want 'clearnet nodes'", name, m.Unit)
+		if tc.m.Unit != "clearnet nodes" {
+			t.Errorf("%s.Unit = %q, want 'clearnet nodes'", name, tc.m.Unit)
 		}
-		wantCov := 103.0 / 300.0 * 100.0
-		if math.Abs(m.CoveragePct-wantCov) > 0.05 {
-			t.Errorf("%s.CoveragePct = %.2f, want %.2f", name, m.CoveragePct, wantCov)
+		wantCov := float64(tc.denom) / 300.0 * 100.0
+		if math.Abs(tc.m.CoveragePct-wantCov) > 0.05 {
+			t.Errorf("%s.CoveragePct = %.2f, want %.2f", name, tc.m.CoveragePct, wantCov)
 		}
-		if m.Method == "" {
+		if tc.m.Method == "" {
 			t.Errorf("%s.Method is empty", name)
 		}
 	}
@@ -634,5 +638,90 @@ func TestBtcNodesEmptySlicesAndZeroGeoDenominator(t *testing.T) {
 	}
 	if strings.Contains(string(rawJSON), `"core_versions":null`) || strings.Contains(string(rawJSON), `"countries":null`) || strings.Contains(string(rawJSON), `"asns":null`) {
 		t.Fatalf("serialized BtcNodes contains null array: %s", string(rawJSON))
+	}
+}
+
+func TestBtcCountryNamesMatchWorldGeoJSON(t *testing.T) {
+	checks := map[string]string{
+		"CN": "China",
+		"TH": "Thailand",
+		"HU": "Hungary",
+		"AE": "United Arab Emirates",
+		"RS": "Republic of Serbia",
+		"CZ": "Czech Republic",
+		"SI": "Slovenia",
+		"SK": "Slovakia",
+		"BS": "The Bahamas",
+		"SZ": "Swaziland",
+		"TL": "East Timor",
+		"GW": "Guinea Bissau",
+		"PS": "West Bank",
+		"XK": "Kosovo",
+		"MT": "Malta",
+	}
+	for cc, want := range checks {
+		if got := btcCountryName(cc); got != want {
+			t.Errorf("btcCountryName(%q) = %q, want %q", cc, got, want)
+		}
+	}
+}
+
+func TestComputeNodeDistributionTracksASNUnresolvedAndHonestNakamotoDenom(t *testing.T) {
+	ip1 := netip.MustParseAddr("1.1.1.1")
+	ip2 := netip.MustParseAddr("2.2.2.2")
+	ip3 := netip.MustParseAddr("2001:db8::1")
+	agg := btcNodeAgg{
+		AsOf:             "2026-11-24T00:00:00Z",
+		Reachable:        10,
+		Clearnet:         3,
+		ClearnetIPCounts: map[netip.Addr]int64{ip1: 1, ip2: 1, ip3: 1},
+		SortedIPs:        []netip.Addr{ip1, ip2, ip3},
+		ClientCounts:     map[string]int64{"Bitcoin Core": 10},
+		CoreVersionCount: map[string]int64{"28.x": 10},
+	}
+	geo := map[netip.Addr]geoHit{
+		ip1: {Country: "US", ASN: 15169, Org: "Google"},
+		ip2: {Country: "DE", ASN: 24940, Org: "Hetzner"},
+		ip3: {Country: "DE", ASN: 0, Org: ""},
+	}
+	dist := computeNodeDistribution(agg, geo)
+	if dist.Unresolved != 0 {
+		t.Errorf("country Unresolved = %d, want 0", dist.Unresolved)
+	}
+	if dist.ASNUnresolved != 1 {
+		t.Errorf("ASNUnresolved = %d, want 1", dist.ASNUnresolved)
+	}
+	if dist.CountryNakamoto.Denominator != 3 {
+		t.Errorf("CountryNakamoto.Denominator = %d, want 3", dist.CountryNakamoto.Denominator)
+	}
+	if dist.ASNNakamoto.Denominator != 2 {
+		t.Errorf("ASNNakamoto.Denominator = %d, want 2 (ASN-resolved only)", dist.ASNNakamoto.Denominator)
+	}
+}
+
+func TestSortedNodeBucketsMergesExistingOther(t *testing.T) {
+	counts := map[string]int64{"28.x": 50, "27.x": 30, "Other": 10, "25.x": 5, "24.x": 5}
+	got := sortedNodeBuckets(counts, 100, 3)
+	otherEntries := 0
+	var otherCount int64
+	for _, b := range got {
+		if b.Label == "Other" {
+			otherEntries++
+			otherCount += b.Count
+		}
+	}
+	if otherEntries != 1 || otherCount != 20 {
+		t.Fatalf("got=%+v, want single Other bucket with count 20", got)
+	}
+}
+
+func TestMergeJoinIPsRejectsMixedAddressFamilyRange(t *testing.T) {
+	ips := []netip.Addr{netip.MustParseAddr("10.0.0.1"), netip.MustParseAddr("2001:db8::1")}
+	ranges := []dbipRangeRow{
+		{Start: netip.MustParseAddr("10.0.0.0"), End: netip.MustParseAddr("2001:db8::ffff"), Country: "US"},
+	}
+	hits := mergeJoinIPs(ips, slices.Values(ranges))
+	if len(hits) != 0 {
+		t.Fatalf("expected mixed IPv4/IPv6 range to be ignored, got %+v", hits)
 	}
 }

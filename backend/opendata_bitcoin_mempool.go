@@ -255,8 +255,8 @@ func consolidationSignal(economySatVB, blocksToClear float64) BtcConsolidationSi
 // foldMempoolStats folds mempool.space's 39-bucket vsizes array (in vbytes)
 // into 6 display bands in vMB: [0-1), [1-2), [2-5), [5-10), [10-50), [50+).
 func foldMempoolStats(ts string, vsizes []float64) (BtcMempoolStatPoint, error) {
-	if len(vsizes) != len(mempoolStatsFeeLevels) {
-		return BtcMempoolStatPoint{}, fmt.Errorf("vsizes len = %d, want %d", len(vsizes), len(mempoolStatsFeeLevels))
+	if len(vsizes) == 0 {
+		return BtcMempoolStatPoint{}, fmt.Errorf("vsizes empty")
 	}
 	pt := BtcMempoolStatPoint{TS: ts}
 	for i, vb := range vsizes {
@@ -265,6 +265,10 @@ func foldMempoolStats(ts string, vsizes []float64) (BtcMempoolStatPoint, error) 
 		}
 		vmb := vb / 1e6
 		pt.TotalVMB += vmb
+		if i >= len(mempoolStatsFeeLevels) {
+			pt.Band50PlusVMB += vmb
+			continue
+		}
 		lvl := mempoolStatsFeeLevels[i]
 		switch {
 		case lvl < 1:
@@ -300,7 +304,8 @@ func fetchMempoolStats(ctx context.Context, period string) ([]BtcMempoolStatPoin
 	if len(raw) == 0 {
 		return nil, "bad_response"
 	}
-	slices.SortFunc(raw, func(a, b struct {
+	slices.Reverse(raw)
+	slices.SortStableFunc(raw, func(a, b struct {
 		Added  int64     `json:"added"`
 		Vsizes []float64 `json:"vsizes"`
 	}) int {
