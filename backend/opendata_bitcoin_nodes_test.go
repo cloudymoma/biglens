@@ -748,3 +748,60 @@ func TestLoadLatestBtcNodesSnapshotNormalizesCountryNames(t *testing.T) {
 		t.Fatalf("normalized country names = %+v, want China & Czech Republic", got.Countries)
 	}
 }
+
+func TestBtcNodesGeoErrorPreservesStaleLastSyncAndReportsSnapshotStale(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.Contains(r.URL.Path, "bitnodes") {
+			_, _ = w.Write([]byte(`{"timestamp":1798156800,"total_nodes":1,"latest_height":970000,"nodes":{"1.1.1.1:8333":[70016,"/Satoshi:28.0.0/",1798156700,1033]}}`))
+			return
+		}
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	defer srv.Close()
+
+	origBit := btcBitnodesLatestURL
+	origDBIP := btcDBIPBaseURL
+	btcBitnodesLatestURL = srv.URL + "/bitnodes"
+	btcDBIPBaseURL = srv.URL + "/dbip"
+	defer func() {
+		btcBitnodesLatestURL = origBit
+		btcDBIPBaseURL = origDBIP
+	}()
+
+	t1 := time.Date(2026, 12, 24, 0, 0, 0, 0, time.UTC)
+	curNow := t1.Add(13 * time.Hour) // > 2 * btcNodesRefreshInterval (12h)
+	settings := BitcoinConfig{}.settings()
+	ns := newBtcNodesSyncer(nil, settings, t.TempDir(), func() time.Time { return curNow })
+	prev := &BtcNodes{
+		AsOf:      t1.Format(time.RFC3339),
+		Reachable: 100,
+		Clearnet:  50,
+		Countries: []BtcNodeCountry{{Code: "US", Name: "United States of America", Count: 50, SharePct: 100}},
+	}
+	ns.cached = prev
+	ns.lastSync = t1
+
+	nodes, bitErr, geoErr := ns.syncOnce(context.Background())
+	if bitErr != "" || geoErr == "" || nodes == nil {
+		t.Fatalf("syncOnce got bitErr=%q geoErr=%q nodes=%+v", bitErr, geoErr, nodes)
+	}
+	if !ns.lastSync.Equal(t1) {
+		t.Fatalf("lastSync = %s, want preserved %s when reusing prev snapshot", ns.lastSync, t1)
+	}
+	if !ns.lastFail.Equal(curNow) {
+		t.Fatalf("lastFail = %s, want %s for retry backoff", ns.lastFail, curNow)
+	}
+
+	svc := newBitcoinService(&Config{})
+	svc.now = func() time.Time { return curNow }
+	gotNodes, bitStatus, dbipStatus := ns.get(context.Background(), svc)
+	if gotNodes == nil || gotNodes.AsOf != prev.AsOf {
+		t.Fatalf("gotNodes = %+v, want prev AsOf %s", gotNodes, prev.AsOf)
+	}
+	if bitStatus.Status != "stale" || bitStatus.Error != "snapshot_stale" {
+		t.Fatalf("bitStatus = %+v, want status=stale error=snapshot_stale", bitStatus)
+	}
+	if dbipStatus.Status != "stale" {
+		t.Fatalf("dbipStatus = %+v, want status=stale", dbipStatus)
+	}
+}

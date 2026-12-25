@@ -204,6 +204,7 @@ func (ns *btcNodesSyncer) syncOnce(ctx context.Context) (retNodes *BtcNodes, ret
 		}
 	}
 
+	reusedPrev := false
 	dist := computeNodeDistribution(agg, geoHits)
 	if geoErr != "" {
 		ns.mu.Lock()
@@ -216,6 +217,7 @@ func (ns *btcNodesSyncer) syncOnce(ctx context.Context) (retNodes *BtcNodes, ret
 		}
 		if prev != nil {
 			dist = *prev
+			reusedPrev = true
 		}
 	} else {
 		saveCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
@@ -225,8 +227,17 @@ func (ns *btcNodesSyncer) syncOnce(ctx context.Context) (retNodes *BtcNodes, ret
 
 	ns.mu.Lock()
 	ns.cached = &dist
-	ns.lastSync = now
-	ns.lastFail = time.Time{}
+	if reusedPrev {
+		if ns.lastSync.IsZero() {
+			if t, err := time.Parse(time.RFC3339, dist.AsOf); err == nil {
+				ns.lastSync = t
+			}
+		}
+		ns.lastFail = now
+	} else {
+		ns.lastSync = now
+		ns.lastFail = time.Time{}
+	}
 	ns.lastBitErr = ""
 	ns.lastGeoErr = geoErr
 	ns.mu.Unlock()
