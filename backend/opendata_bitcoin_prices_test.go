@@ -716,15 +716,81 @@ func TestPriceSyncColdStartDoesNotSkipCoinbaseOrPersistToday(t *testing.T) {
 }
 
 func TestPriceSyncEnsureLoadedAndPutRowsRespectDBErrors(t *testing.T) {
+	var httpHits atomic.Int32
+	var onSyncedCalls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		httpHits.Add(1)
+		_, _ = w.Write([]byte(`{"values":[{"x":1282089600,"y":0.07}]}`))
+	}))
+	defer srv.Close()
+
 	store := openTestRiskStore(t)
 	_ = store.Close()
 	syncer := newBtcPriceSyncer(store, BitcoinConfig{}.settings(), time.Now)
-	syncer.ensureLoaded(context.Background())
+	syncer.blockchainURL = srv.URL
+	syncer.coinbaseCandlesURL = srv.URL
+	syncer.onSynced = func(context.Context) { onSyncedCalls.Add(1) }
+
+	if syncer.ensureLoaded(context.Background()) {
+		t.Fatal("ensureLoaded returned true despite DB read error")
+	}
 	if syncer.loaded {
 		t.Fatal("ensureLoaded latched loaded=true despite DB read error")
 	}
-	syncer.putRows(context.Background(), []btcPriceDay{{Day: "2026-10-01", Close: 60000, Source: "coinbase"}})
+	syncer.touch()
+	syncer.syncOnce(context.Background())
+	if httpHits.Load() != 0 {
+		t.Fatalf("syncOnce made %d HTTP calls after ensureLoaded DB error, want 0", httpHits.Load())
+	}
+	if syncer.putRows(context.Background(), []btcPriceDay{{Day: "2026-10-01", Close: 60000, Source: "coinbase"}}) {
+		t.Fatal("putRows returned true despite DB upsert error")
+	}
 	if _, ok := syncer.byDay["2026-10-01"]; ok {
 		t.Fatal("putRows mutated in-memory map despite DB upsert error")
+	}
+	// Even if already loaded, a failed upsert must not trigger onSynced.
+	syncer.loaded = true
+	syncer.settings.Providers["coinbase"] = false
+	syncer.settings.Providers["kraken"] = false
+	syncer.settings.Providers["coinmetrics"] = false
+	syncer.syncOnce(context.Background())
+	if onSyncedCalls.Load() != 0 {
+		t.Fatalf("onSynced called %d times despite DB upsert error, want 0", onSyncedCalls.Load())
+	}
+}
+
+func TestPriceSyncKrakenOnlyColdStartDoesNotGap2015ToRecent(t *testing.T) {
+	bcSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"values":[
+			{"x":1282089600,"y":0.07},
+			{"x":1437264000,"y":276.74},
+			{"x":1577836800,"y":7200.00},
+			{"x":1795392000,"y":60000.00}
+		]}`))
+	}))
+	defer bcSrv.Close()
+	krSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"error":[],"result":{"XXBTZUSD":[[1795392000,"59500","60500","59000","60100","60000","120.5",50]],"last":0}}`))
+	}))
+	defer krSrv.Close()
+
+	settings := BitcoinConfig{}.settings()
+	settings.Providers["coinbase"] = false
+	settings.Providers["kraken"] = true
+	settings.Providers["blockchain_com"] = true
+	settings.Providers["coinmetrics"] = false
+
+	now := func() time.Time { return time.Date(2026, 11, 24, 10, 0, 0, 0, time.UTC) }
+	syncer := newBtcPriceSyncer(nil, settings, now)
+	syncer.blockchainURL = bcSrv.URL
+	syncer.krakenOHLCURL = krSrv.URL
+	syncer.touch()
+	syncer.syncOnce(context.Background())
+
+	if r, ok := syncer.byDay["2020-01-01"]; !ok || r.Close != 7200.0 {
+		t.Fatalf("2020-01-01 missing when coinbase disabled + kraken enabled: %+v", r)
+	}
+	if r, ok := syncer.byDay["2026-11-23"]; !ok || r.Source != "kraken" || r.Close != 60100.0 {
+		t.Fatalf("2026-11-23 should be upgraded to kraken OHLCV, got %+v", r)
 	}
 }

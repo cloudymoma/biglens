@@ -111,37 +111,38 @@ func (s *btcPriceSyncer) touchAsync() {
 	}
 }
 
-func (s *btcPriceSyncer) ensureLoaded(ctx context.Context) {
+func (s *btcPriceSyncer) ensureLoaded(ctx context.Context) bool {
 	if s == nil {
-		return
+		return false
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.loaded {
-		return
+		return true
 	}
 	if s.store != nil {
 		rows, err := s.store.loadBtcPrices(ctx)
 		if err != nil {
 			slog.Warn("btc prices: sqlite load failed", "error", err)
-			return
+			return false
 		}
 		for _, r := range rows {
 			s.byDay[r.Day] = r
 		}
 	}
 	s.loaded = true
+	return true
 }
 
-func (s *btcPriceSyncer) putRows(ctx context.Context, rows []btcPriceDay) {
+func (s *btcPriceSyncer) putRows(ctx context.Context, rows []btcPriceDay) bool {
 	if len(rows) == 0 {
-		return
+		return false
 	}
 	now := s.now().UTC()
 	if s.store != nil {
 		if err := s.store.upsertBtcPrices(ctx, rows, now); err != nil {
 			slog.Warn("btc prices: sqlite upsert failed", "error", err)
-			return
+			return false
 		}
 	}
 	at := now.Format(time.RFC3339)
@@ -155,6 +156,7 @@ func (s *btcPriceSyncer) putRows(ctx context.Context, rows []btcPriceDay) {
 	}
 	s.lastSync = now
 	s.mu.Unlock()
+	return true
 }
 
 func (s *btcPriceSyncer) syncOnce(ctx context.Context) {
@@ -168,7 +170,9 @@ func (s *btcPriceSyncer) syncOnce(ctx context.Context) {
 	s.lastAttempt = s.now().UTC()
 	s.mu.Unlock()
 
-	s.ensureLoaded(ctx)
+	if !s.ensureLoaded(ctx) {
+		return
+	}
 	var wrote bool
 
 	s.mu.RLock()
@@ -188,13 +192,13 @@ func (s *btcPriceSyncer) syncOnce(ctx context.Context) {
 
 	yesterday := civil.DateOf(s.now().UTC()).AddDays(-1)
 	bootMaxDay := yesterday.String()
-	if s.settings.Providers["coinbase"] || s.settings.Providers["kraken"] {
+	if s.settings.Providers["coinbase"] {
 		if bootMaxDay >= btcPriceCoinbaseStart {
 			bootMaxDay = "2015-07-19"
 		}
 	}
 
-	// 1. Bootstrap early history (2010-08-18..2015-07-19, or ..yesterday if exchange feeds disabled).
+	// 1. Bootstrap early history (2010-08-18..2015-07-19 when Coinbase is enabled, else ..yesterday).
 	if earliest == "" || earliest > btcPriceCoverageStart {
 		var boot []btcPriceDay
 		if s.settings.Providers["blockchain_com"] {
@@ -203,8 +207,7 @@ func (s *btcPriceSyncer) syncOnce(ctx context.Context) {
 		if len(boot) == 0 && s.settings.Providers["coinmetrics"] {
 			boot = s.fetchCoinMetricsBootstrap(ctx, bootMaxDay)
 		}
-		if len(boot) > 0 {
-			s.putRows(ctx, boot)
+		if s.putRows(ctx, boot) {
 			wrote = true
 		}
 	}
@@ -250,15 +253,13 @@ func (s *btcPriceSyncer) syncOnce(ctx context.Context) {
 	var synced bool
 	if s.settings.Providers["coinbase"] {
 		rows, ok := s.fetchCoinbaseCandlesRange(ctx, startDate, yesterday)
-		if len(rows) > 0 {
-			s.putRows(ctx, rows)
+		if s.putRows(ctx, rows) {
 			wrote = true
 		}
 		synced = ok
 	}
 	if !synced && s.settings.Providers["kraken"] {
-		if rows := s.fetchKrakenOHLC(ctx, startDate, yesterday); len(rows) > 0 {
-			s.putRows(ctx, rows)
+		if rows := s.fetchKrakenOHLC(ctx, startDate, yesterday); s.putRows(ctx, rows) {
 			wrote = true
 		}
 	}
