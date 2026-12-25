@@ -919,7 +919,7 @@ export default function MiningTab({ active = true, bqControl, bigquery, refreshT
                         className="py-2 text-right font-mono"
                         style={{
                           color:
-                            effectivePrice > 0 && nowBtcPerPH > 0
+                            effectivePrice > 0 && nowBtcPerPH > 0 && Number.isFinite(elec)
                               ? profitable
                                 ? '#22c55e'
                                 : '#ef4444'

@@ -395,8 +395,10 @@ export default function HoldersTab({
     ],
   };
 
-  // Holder state charts (requires baseline; exclude blocked rows from chart series)
-  const validHolderRows = holderRows.filter(r => !r.blocked);
+  // Holder state charts (requires baseline; exclude invariant-halted rows while keeping price-gated satoshi cohorts)
+  const validHolderRows = holderRows.filter(
+    r => !r.blocked || r.blocked === 'price_history_incomplete',
+  );
   const hDates = validHolderRows.map(r => (days >= 365 ? r.date : r.date.slice(5)));
   const hodlWavesOption = {
     tooltip: { ...CHART_TOOLTIP, trigger: 'axis' },

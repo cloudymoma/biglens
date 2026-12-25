@@ -284,11 +284,13 @@ test('Wave 3 tab polish: split basis curves, Coinbase CDE label, Holders fallbac
   assert.ok(!holdersSrc.includes('`btc_coinage`'), 'HoldersTab must not render literal Markdown backticks');
   assert.ok(holdersSrc.includes('of 21M max supply') && !holdersSrc.includes('} dominance'), 'HoldersTab must label treasury % as % of 21M max supply, not dominance');
   assert.ok(holdersSrc.includes('latestSharePct'), 'HoldersTab must fall back to latest non-null exchange_share_pct');
+  assert.ok(holdersSrc.includes("r.blocked === 'price_history_incomplete'"), 'HoldersTab must keep price_history_incomplete rows for satoshi-only HODL/LTH/STH charts');
   assert.ok(holdersSrc.includes('Top 20 largest dormant UTXO spends'), 'Whale table note must not claim oldest/largest');
 
   const miningSrc = readBitcoinSrc('MiningTab.tsx');
   assert.ok(miningSrc.includes('Hashrate (3d)'), 'MiningTab KPI must label 3d current_hashrate_ehs honestly');
   assert.ok(miningSrc.includes('/ 10¹⁸'), 'MiningTab implied hashrate HelpTip must include / 10^18');
+  assert.ok(miningSrc.includes('effectivePrice > 0 && nowBtcPerPH > 0 && Number.isFinite(elec)'), 'MiningTab Break-even color must stay neutral when elec is invalid');
   assert.ok(!miningSrc.includes('§10.2') && !miningSrc.includes('§7.2'), 'MiningTab must not leak internal § section refs');
 
   const valSrc = readBitcoinSrc('ValuationTab.tsx');
