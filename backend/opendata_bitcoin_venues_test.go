@@ -453,3 +453,34 @@ func TestCoinbaseCDEMultiContractAndIndexPrice(t *testing.T) {
 		t.Fatalf("PremiumPct = %v, want 0.2", got.PremiumPct)
 	}
 }
+
+func TestCoinbaseCDEOrderIndependence(t *testing.T) {
+	// Place unpriced BIT and priced dated BIT BEFORE BIP perpetual to verify order-independent MarkPrice/IndexPrice.
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"products":[
+			{"product_id":"BIT-25MAR27-CDE","price":"","volume_24h":"","future_product_details":{"contract_root_unit":"BTC","contract_size":"0.01","open_interest":"50000"}},
+			{"product_id":"BIT-24DEC26-CDE","price":"52000","volume_24h":"5000","future_product_details":{"contract_root_unit":"BTC","contract_size":"0.01","open_interest":"100000","index_price":"50000"}},
+			{"product_id":"BIP-20DEC30-CDE","price":"50100","volume_24h":"10000","future_product_details":{"contract_root_unit":"BTC","contract_size":"0.01","open_interest":"200000","funding_rate":"0.00001","funding_interval":"3600s","index_price":"50000"}}
+		]}`))
+	}))
+	defer srv.Close()
+
+	ad := newCoinbaseAdapter()
+	ad.cdeProductsURL = srv.URL
+	got, code := ad.Fetch(context.Background())
+	if code != "" {
+		t.Fatalf("Fetch code = %q", code)
+	}
+	if got.CDEOIBTC == nil || math.Abs(*got.CDEOIBTC-3500) > 1e-6 {
+		t.Fatalf("CDEOIBTC = %v, want 3500", got.CDEOIBTC)
+	}
+	// Unpriced BIT (500 BTC) must use BIP MarkPrice 50100; priced BIT (1000 BTC * 52000); BIP (2000 BTC * 50100).
+	wantOIUSD := 500.0*50100.0 + 1000.0*52000.0 + 2000.0*50100.0
+	if got.CDEOIUSD == nil || math.Abs(*got.CDEOIUSD-wantOIUSD) > 1.0 {
+		t.Fatalf("CDEOIUSD = %v, want %.2f", got.CDEOIUSD, wantOIUSD)
+	}
+	// PremiumPct must reflect BIP perpetual (+0.2%), not dated BIT (+4.0%).
+	if got.PremiumPct == nil || math.Abs(*got.PremiumPct-0.2) > 1e-6 {
+		t.Fatalf("PremiumPct = %v, want 0.2", got.PremiumPct)
+	}
+}
