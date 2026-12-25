@@ -891,10 +891,10 @@ func TestMarketsCFTCCDEFallbackUpdatesCoinbaseRowWithoutDuplicateOIShare(t *test
 		t.Fatal(err)
 	}
 	var cbRows int
-	var cbVenueOI *float64
-	for _, r := range data.Venues {
-		if r.Venue == "coinbase" {
-			cbVenueOI = r.OIUSD
+	var cbVenue *BtcVenueRow
+	for i := range data.Venues {
+		if data.Venues[i].Venue == "coinbase" {
+			cbVenue = &data.Venues[i]
 		}
 	}
 	for _, sh := range data.OIShares {
@@ -902,10 +902,125 @@ func TestMarketsCFTCCDEFallbackUpdatesCoinbaseRowWithoutDuplicateOIShare(t *test
 			cbRows++
 		}
 	}
-	if cbVenueOI == nil || *cbVenueOI <= 0 {
-		t.Fatalf("expected CFTC CDE fallback to populate venues[coinbase].OIUSD, got %v", cbVenueOI)
+	if cbVenue == nil || cbVenue.OIUSD == nil || *cbVenue.OIUSD <= 0 {
+		t.Fatalf("expected CFTC CDE fallback to populate venues[coinbase].OIUSD, got %+v", cbVenue)
 	}
 	if cbRows != 1 {
 		t.Fatalf("oi_shares coinbase entries = %d, want 1", cbRows)
+	}
+	if len(cbVenue.Sources) == 0 || cbVenue.Sources[0].Via != "cftc" || cbVenue.Sources[0].Status != "ok" || cbVenue.Sources[0].Error != "" {
+		t.Fatalf("venues[coinbase].Sources[0] = %+v, want via=cftc status=ok error=''", cbVenue.Sources)
+	}
+	var topCB *SourceStatus
+	for i := range data.Sources {
+		if data.Sources[i].ID == "coinbase" {
+			topCB = &data.Sources[i]
+			break
+		}
+	}
+	if topCB == nil || topCB.Via != "cftc" || topCB.Status != "ok" || topCB.Error != "" {
+		t.Fatalf("top-level Sources[coinbase] = %+v, want via=cftc status=ok error=''", topCB)
+	}
+}
+
+func TestCFTCBitcoinRejectsSchemaDriftOnLatestWeek(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`[
+			{
+				"market_and_exchange_names": "BITCOIN - CHICAGO MERCANTILE EXCHANGE",
+				"cftc_contract_market_code": "133741",
+				"report_date_as_yyyy_mm_dd": "2026-11-24T00:00:00.000",
+				"contract_units": "(5 Bitcoins)",
+				"open_interest_all": "20000",
+				"dealer_positions_long_all": "5000",
+				"dealer_positions_short_all": "5000"
+			},
+			{
+				"market_and_exchange_names": "BITCOIN - CHICAGO MERCANTILE EXCHANGE",
+				"cftc_contract_market_code": "133741",
+				"report_date_as_yyyy_mm_dd": "2026-11-17T00:00:00.000",
+				"contract_units": "(5 Bitcoins)",
+				"open_interest_all": "19257",
+				"dealer_positions_long_all": "5008",
+				"dealer_positions_short_all": "5511",
+				"asset_mgr_positions_long": "3901",
+				"asset_mgr_positions_short": "1616",
+				"lev_money_positions_long": "6264",
+				"lev_money_positions_short": "7475",
+				"other_rept_positions_long": "98",
+				"other_rept_positions_short": "575"
+			}
+		]`))
+	}))
+	defer srv.Close()
+	orig := btcCFTCTFFBaseURL
+	btcCFTCTFFBaseURL = srv.URL
+	defer func() { btcCFTCTFFBaseURL = orig }()
+
+	got, code := fetchCFTCBitcoin(context.Background(), 52)
+	if code != "bad_response" || got != nil {
+		t.Fatalf("expected bad_response when newest week has schema drift, got code=%q got=%+v", code, got)
+	}
+}
+
+func TestPutBtcMarketDailyMonotonicPreservesNonNullFields(t *testing.T) {
+	ctx := context.Background()
+	store := openTestRiskStore(t)
+	now := time.Date(2026, 10, 17, 1, 0, 0, 0, time.UTC)
+
+	// 1. Initial insert with valid total_oi_usd and null rv30.
+	inserted, err := store.putBtcMarketDaily(ctx, BtcMarketDailyPoint{
+		Date:       "2026-10-17",
+		TotalOIUSD: btcFloatPtr(40e9),
+		DVOL:       btcFloatPtr(52.0),
+	}, now)
+	if err != nil || !inserted {
+		t.Fatalf("initial insert: inserted=%v err=%v", inserted, err)
+	}
+
+	// 2. Degraded retry (total_oi_usd=nil, rv30=55) must NOT wipe existing total_oi_usd.
+	updated, err := store.putBtcMarketDaily(ctx, BtcMarketDailyPoint{
+		Date: "2026-10-17",
+		RV30: btcFloatPtr(55.0),
+	}, now.Add(time.Hour))
+	if err != nil || updated {
+		t.Fatalf("degraded retry updated=%v err=%v, want false", updated, err)
+	}
+
+	// 3. No-op retry (still rv30=nil) must NOT rewrite row.
+	updated, err = store.putBtcMarketDaily(ctx, BtcMarketDailyPoint{
+		Date:       "2026-10-17",
+		TotalOIUSD: btcFloatPtr(39e9),
+	}, now.Add(2*time.Hour))
+	if err != nil || updated {
+		t.Fatalf("no-improvement retry updated=%v err=%v, want false", updated, err)
+	}
+
+	// 4. Complete retry (both total_oi_usd and rv30 non-null) MUST update.
+	updated, err = store.putBtcMarketDaily(ctx, BtcMarketDailyPoint{
+		Date:       "2026-10-17",
+		TotalOIUSD: btcFloatPtr(41e9),
+		RV30:       btcFloatPtr(55.0),
+	}, now.Add(3*time.Hour))
+	if err != nil || !updated {
+		t.Fatalf("complete retry updated=%v err=%v, want true", updated, err)
+	}
+
+	// 5. Subsequent retry with rv30=nil must NOT regress the complete row.
+	updated, err = store.putBtcMarketDaily(ctx, BtcMarketDailyPoint{
+		Date:       "2026-10-17",
+		TotalOIUSD: btcFloatPtr(42e9),
+	}, now.Add(4*time.Hour))
+	if err != nil || updated {
+		t.Fatalf("regressive retry updated=%v err=%v, want false", updated, err)
+	}
+
+	rows, err := store.loadBtcMarketDaily(ctx, 10)
+	if err != nil || len(rows) != 1 {
+		t.Fatalf("rows=%+v err=%v", rows, err)
+	}
+	if rows[0].TotalOIUSD == nil || *rows[0].TotalOIUSD != 41e9 || rows[0].RV30 == nil || *rows[0].RV30 != 55.0 {
+		t.Fatalf("final stored row = %+v, want TotalOIUSD=41e9 RV30=55.0", rows[0])
 	}
 }

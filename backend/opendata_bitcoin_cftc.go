@@ -125,6 +125,7 @@ func fetchCFTCBitcoin(ctx context.Context, weeks int) (*BtcCFTCSummary, string) 
 	latestByMarket := make(map[string]BtcCFTCWeekPoint)
 	var cmeHistory []BtcCFTCWeekPoint
 	var asOfDate string
+	var maxSeenDate string
 	var missingPosRows int
 
 	for _, r := range rows {
@@ -142,6 +143,9 @@ func fetchCFTCBitcoin(ctx context.Context, weeks int) (*BtcCFTCSummary, string) 
 		oiContractsF, okOI := parseBtcFloat(r.OpenInterestAll)
 		if !okOI {
 			continue
+		}
+		if date > maxSeenDate {
+			maxSeenDate = date
 		}
 		dLong, okDL := parseBtcFloat(r.DealerLong)
 		dShort, okDS := parseBtcFloat(r.DealerShort)
@@ -181,10 +185,10 @@ func fetchCFTCBitcoin(ctx context.Context, weeks int) (*BtcCFTCSummary, string) 
 			cmeHistory = append(cmeHistory, pt)
 		}
 	}
+	if missingPosRows > 0 && (asOfDate == "" || maxSeenDate > asOfDate) {
+		return nil, "bad_response"
+	}
 	if asOfDate == "" {
-		if missingPosRows > 0 {
-			return nil, "bad_response"
-		}
 		return nil, "empty_response"
 	}
 

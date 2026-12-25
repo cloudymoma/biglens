@@ -515,6 +515,14 @@ func (h *APIHandler) buildMarketsData(ctx context.Context) BtcMarketsData {
 					venues[i].Sources[0].Via = "cftc"
 					venues[i].Sources[0].Status = cftcSrc.Status
 					venues[i].Sources[0].AsOf = cot.AsOfReportDate
+					venues[i].Sources[0].Error = cftcSrc.Error
+					venues[i].Sources[0].License = cftcSrc.License
+					for j := range venueSourceBadges {
+						if venueSourceBadges[j].ID == "coinbase" {
+							venueSourceBadges[j] = venues[i].Sources[0]
+							break
+						}
+					}
 				}
 				break
 			}
