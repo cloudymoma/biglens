@@ -513,9 +513,6 @@ func (h *APIHandler) buildBtcMiningData(ctx context.Context, r *http.Request, pe
 		rewBTC := rewardByDay[hp.Date]
 		if rewBTC <= 0 {
 			rewBTC = btcFallbackSubsidyBTCForDate(hp.Date)
-			if rewBTC <= 0 && halving.SubsidyNowBTC != nil {
-				rewBTC = *halving.SubsidyNowBTC
-			}
 		}
 		if rewBTC <= 0 {
 			continue
@@ -786,9 +783,20 @@ func (h *APIHandler) BitcoinMining(w http.ResponseWriter, r *http.Request) {
 
 func miningDifficultyForDate(day string, adjustments []BtcDifficultyHistoryPoint, currDiff *float64) float64 {
 	var d float64
-	for _, adj := range adjustments {
-		if adj.Date <= day && adj.Difficulty > 0 {
-			d = adj.Difficulty
+	idx, found := slices.BinarySearchFunc(adjustments, day, func(adj BtcDifficultyHistoryPoint, target string) int {
+		return strings.Compare(adj.Date, target)
+	})
+	if !found {
+		idx--
+	} else {
+		for idx+1 < len(adjustments) && adjustments[idx+1].Date == day {
+			idx++
+		}
+	}
+	for i := idx; i >= 0; i-- {
+		if adjustments[i].Difficulty > 0 {
+			d = adjustments[i].Difficulty
+			break
 		}
 	}
 	if d <= 0 && len(adjustments) > 0 && adjustments[0].Difficulty > 0 {

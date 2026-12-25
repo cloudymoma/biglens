@@ -966,42 +966,42 @@ func computeOverviewExchangeStats(cmRows []BtcCMMetricRow, now time.Time) btcOve
 	if len(cmRows) == 0 {
 		return out
 	}
-	flows := cmRowsToExchangeFlows(cmRows, 30, now)
-	if len(flows) > 0 {
-		out.flash = flows[len(flows)-1].Provisional
-		for i := len(flows) - 1; i >= 0; i-- {
-			if out.balanceBTC == nil && flows[i].SupplyExBTC != nil {
-				out.balanceBTC = flows[i].SupplyExBTC
-			}
-			if out.balancePct == nil && flows[i].ExchangeSharePct != nil {
-				out.balancePct = flows[i].ExchangeSharePct
-			}
-			if out.balanceBTC != nil && out.balancePct != nil {
-				break
-			}
-		}
-	}
-	// Sum the latest 7 valid daily rows within the trailing 14 calendar days so Overview
-	// matches HoldersTab's 7-day rolling window regardless of CoinMetrics T-1 close lag.
+	// Single reverse scan over ascending cmRows: avoids allocating a full-history
+	// slice while matching HoldersTab's 7-day rolling window and 30d balance fallback.
+	cutoff30 := now.UTC().AddDate(0, 0, -30).Format("2006-01-02")
 	minDate := now.UTC().AddDate(0, 0, -14).Format("2006-01-02")
-	var valid []BtcCMMetricRow
-	for _, r := range cmRows {
-		if r.Date < minDate || r.NetFlowExUSD == nil {
-			continue
+	var (
+		flowRows       int
+		sumUSD, sumBTC float64
+		cntUSD, cntBTC int
+	)
+	for i := len(cmRows) - 1; i >= 0; i-- {
+		r := cmRows[i]
+		if r.Date < cutoff30 {
+			break
 		}
-		valid = append(valid, r)
-	}
-	if len(valid) > 7 {
-		valid = valid[len(valid)-7:]
-	}
-	var sumUSD, sumBTC float64
-	var cntUSD, cntBTC int
-	for _, r := range valid {
-		sumUSD += *r.NetFlowExUSD
-		cntUSD++
-		if r.PriceUSD != nil && *r.PriceUSD > 0 {
-			sumBTC += *r.NetFlowExUSD / *r.PriceUSD
-			cntBTC++
+		if flowRows < 30 && (r.FlowInExUSD != nil || r.FlowOutExUSD != nil || r.SplyExNtv != nil) {
+			if flowRows == 0 {
+				out.flash = r.Provisional
+			}
+			if out.balanceBTC == nil && r.SplyExNtv != nil {
+				out.balanceBTC = r.SplyExNtv
+			}
+			if out.balancePct == nil && r.ExchangeSharePct != nil {
+				out.balancePct = r.ExchangeSharePct
+			}
+			flowRows++
+		}
+		if r.Date >= minDate && r.NetFlowExUSD != nil && cntUSD < 7 {
+			sumUSD += *r.NetFlowExUSD
+			cntUSD++
+			if r.PriceUSD != nil && *r.PriceUSD > 0 {
+				sumBTC += *r.NetFlowExUSD / *r.PriceUSD
+				cntBTC++
+			}
+		}
+		if flowRows > 0 && out.balanceBTC != nil && out.balancePct != nil && (cntUSD >= 7 || r.Date < minDate) {
+			break
 		}
 	}
 	if cntUSD > 0 {

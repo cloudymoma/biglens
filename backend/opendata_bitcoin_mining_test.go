@@ -366,10 +366,20 @@ func TestComputeBtcMiningPoolsNakamotoDenominator(t *testing.T) {
 func TestMiningPreRetargetDifficultyAndSubsidyFallback(t *testing.T) {
 	adjs := []BtcDifficultyHistoryPoint{
 		{Date: "2026-08-20", Difficulty: 125_000_000_000_000.0, AdjustmentPct: 25.0},
+		{Date: "2026-09-03", Difficulty: 130_000_000_000_000.0, AdjustmentPct: 4.0},
+		{Date: "2026-09-17", Difficulty: 135_000_000_000_000.0, AdjustmentPct: 3.85},
 	}
-	got := miningDifficultyForDate("2026-08-15", adjs, nil)
-	if math.Abs(got-100_000_000_000_000.0) > 1.0 {
+	if got := miningDifficultyForDate("2026-08-15", adjs, nil); math.Abs(got-100_000_000_000_000.0) > 1.0 {
 		t.Fatalf("pre-retarget diff = %.2f, want 100T", got)
+	}
+	if got := miningDifficultyForDate("2026-08-20", adjs, nil); math.Abs(got-125_000_000_000_000.0) > 1.0 {
+		t.Fatalf("exact adjustment day diff = %.2f, want 125T", got)
+	}
+	if got := miningDifficultyForDate("2026-09-10", adjs, nil); math.Abs(got-130_000_000_000_000.0) > 1.0 {
+		t.Fatalf("between adjustments diff = %.2f, want 130T", got)
+	}
+	if got := miningDifficultyForDate("2026-10-01", adjs, nil); math.Abs(got-135_000_000_000_000.0) > 1.0 {
+		t.Fatalf("after last adjustment diff = %.2f, want 135T", got)
 	}
 	if s := btcFallbackSubsidyBTCForDate("2024-04-19"); s != 6.25 {
 		t.Fatalf("2024-04-19 subsidy = %v, want 6.25", s)

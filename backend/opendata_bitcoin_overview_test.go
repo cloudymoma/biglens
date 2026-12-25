@@ -557,6 +557,22 @@ func TestComputeOverviewExchangeStatsExact7DaysAndShareFallback(t *testing.T) {
 	if got.balancePct == nil || math.Abs(*got.balancePct-13.42) > 1e-6 {
 		t.Fatalf("balancePct = %v, want 13.42 fallback from 2026-11-22", got.balancePct)
 	}
+
+	// Verify reverse scan handles a large historical slice with provisional latest row.
+	var big []BtcCMMetricRow
+	base := time.Date(2021, 1, 1, 0, 0, 0, 0, time.UTC)
+	for i := 0; i < 2140; i++ {
+		d := base.AddDate(0, 0, i).Format("2006-01-02")
+		big = append(big, BtcCMMetricRow{Date: d, PriceUSD: btcFloatPtr(50000)})
+	}
+	rows[len(rows)-1].Provisional = true
+	big = append(big, rows...)
+	gotBig := computeOverviewExchangeStats(big, now)
+	if !gotBig.flash || gotBig.net7dUSD == nil || math.Abs(*gotBig.net7dUSD-(-700)) > 1e-6 ||
+		gotBig.balanceBTC == nil || *gotBig.balanceBTC != 2708000 ||
+		gotBig.balancePct == nil || *gotBig.balancePct != 13.42 {
+		t.Fatalf("gotBig = %+v", gotBig)
+	}
 }
 
 func TestResolveOverviewDominancePctNeverUsesTreasuryShare(t *testing.T) {
